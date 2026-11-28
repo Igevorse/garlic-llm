@@ -1173,7 +1173,9 @@ int engine_state_copy(Engine* e, uint64_t buf, int save) {
     return submit(e);
 }
 
-int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next) {
+int engine_run_cancellable(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
+                           uint32_t* next, EngineCancelFn cancel, void* user) {
+    if (cancel && cancel(user)) return ENGINE_CANCELED;
     if (pos0 + n > (int)e->max_seq || pos0 + n > (int)e->ctx_limit) {
         fail(e, "context full (%d tokens)", pos0 + n);
         return -1;
@@ -1206,6 +1208,7 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
 #ifdef GARLIC_SPEC
             if (spec_active(e)) spec_prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, (uint32_t)k, (uint32_t)(pos0 + i0));
 #endif
+            if (cancel && cancel(user)) return ENGINE_CANCELED;
             if (submit_go(e)) return -1;
             uint64_t next_stage = e->staging + (uint64_t)(c ^ 1) * e->pf_rows * rowb;
             for (int i = 0; e->cpu_embed && i < k1; i++)
@@ -1215,6 +1218,7 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
                 }
             if (submit_wait(e)) return -1;
             gpu += e->last_gpu_seconds;
+            if (cancel && cancel(user)) return ENGINE_CANCELED;
         }
 #undef PF_SIZE
 #undef PF_FIRST
@@ -1231,13 +1235,19 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
                 if (fetch_row(e, tokens[i], (float*)(uintptr_t)(e->staging + (uint64_t)(i - i0) * e->hidden * 4)))
                     return -1;
         for (int i = i0; i < i1; i++) step(e, pos0 + i, tokens[i], (uint32_t)(i - i0), i == n - 1, inv_temp, seed);
+        if (cancel && cancel(user)) return ENGINE_CANCELED;
         if (submit(e)) return -1;
         gpu += e->last_gpu_seconds;
+        if (cancel && cancel(user)) return ENGINE_CANCELED;
     }
     e->last_gpu_seconds = gpu;
     e->last_row = *(volatile uint32_t*)(uintptr_t)e->last;
     *next = engine_token_of(e, e->last_row);
     return 0;
+}
+
+int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next) {
+    return engine_run_cancellable(e, tokens, n, pos0, temperature, seed, next, NULL, NULL);
 }
 
 // For each matrix shape of the model, time the product kernels of shaders/prefill.h for batches of 32 and of 16

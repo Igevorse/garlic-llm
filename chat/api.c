@@ -28,6 +28,8 @@
 #define API_IPPROTO_TCP 6
 #define API_IPPROTO_UDP 17
 
+#include "api_peer.inc"
+
 typedef struct {                // the BSD sockaddr_in: 16 bytes, the same size as OrbisNetSockaddr
     uint8_t len, family;
     uint16_t port;              // network byte order
@@ -95,7 +97,7 @@ void api_done(ApiJob* job) {
     scePthreadMutexLock(&api_mu);
     busy = 0;
     scePthreadMutexUnlock(&api_mu);
-    job->done = 1;
+    __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
 }
 
 // the header value of Authorization must be "Bearer <key>"
@@ -171,8 +173,20 @@ static void serve_chat(int fd, HttpRequest* req) {
         return;
     }
     say("api: chat request, %zu bytes, %s", req->body_len, cr.stream ? "streamed" : "whole reply");
-    // the main loop writes the reply to fd; the connection is closed here once it is written
-    while (!job->done) sceKernelUsleep(5000);
+    // The listener owns close/free. Only it can drop a queued job; a taken job must publish done first.
+    int dropped = 0;
+    for (;;) {
+        ApiProbeWarning warning = {0};
+        scePthreadMutexLock(&api_mu);
+        dropped = api_drop_disconnected_job(&queued, &busy, job, &warning);
+        int pending = queued == job;
+        scePthreadMutexUnlock(&api_mu);
+        api_warn_probe(&warning);
+        if (!pending) break;
+        sceKernelUsleep(5000);
+    }
+    if (!dropped)
+        while (!__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) sceKernelUsleep(5000);
     free(job->body);
     free(job);
 }

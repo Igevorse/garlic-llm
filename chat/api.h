@@ -13,7 +13,8 @@ typedef struct ApiJob {
     int fd;                     // the connection: the main thread writes the whole reply to it
     char* body;                 // the request's JSON (validated by the server thread)
     size_t body_len;
-    volatile int done;          // 1 once the main thread has written the reply
+    int done;                   // published once the main thread is finished with the job
+    int disconnected, probe_reported;  // probed by the listener until dequeue, then only by the main thread
     struct ApiJob* next;
 } ApiJob;
 
@@ -23,10 +24,12 @@ int api_enable(int on);
 int api_enabled(void);
 // Where the API listens while it is on: "192.168.1.5:8080", or ":8080" if the console's address is not known.
 const char* api_address(void);
-// Main thread: the job waiting for the model, or NULL. Its reply must be written to job->fd, then api_done(job).
+// Main thread: the job waiting for the model, or NULL. Finish every taken job with api_done(job).
 ApiJob* api_take(void);
 void api_done(ApiJob* job);
-// Writes all n bytes to fd. Returns 0, or -1 if the client went away.
+// Check the accepted socket for a confirmed reset or abort. Once a response write fails, the job is also done.
+int api_disconnected(void* job);
+// Writes all n bytes to fd. Returns 0, or -1 if the write failed.
 int api_send(int fd, const char* p, size_t n);
 // The model's name as the API reports it.
 void api_set_model(const char* name);

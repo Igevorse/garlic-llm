@@ -342,7 +342,7 @@ static volatile uint32_t* ST(void) { return (volatile uint32_t*)(uintptr_t)g_spe
 // Submission D: the head over the pairs (Hc rows 0..c-1 with the tokens of rows `rows` / the CPU's staging row for
 // the last one when it is not a draft row), then the chain. i0 = index of the first pair.
 static int spec_draft(Engine* e, const uint32_t* rows, uint32_t c, uint32_t i0, int stage_last, float inv_temp,
-                      uint32_t seed, int kmax) {
+                      uint32_t seed, int kmax, EngineCancelFn cancel, void* user) {
     Spec* s = &g_spec;
     uint64_t H = e->hidden;
     double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
@@ -368,6 +368,7 @@ static int spec_draft(Engine* e, const uint32_t* rows, uint32_t c, uint32_t i0, 
     } else {
         st[ST_STOP] = 1;
     }
+    if (cancel && cancel(user)) return ENGINE_CANCELED;
     if (submit(e)) return -1;
     s->gpu_d += e->last_gpu_seconds;
     s->drafted = 1;
@@ -376,7 +377,8 @@ static int spec_draft(Engine* e, const uint32_t* rows, uint32_t c, uint32_t i0, 
 
 // Submission V: the 9B over [tok, d_1..d_K] at pos..pos+K, acceptance, commit. Hc rows 1..K+1 get the final-norm
 // hidden states (Hc row 0 keeps the carry: h at pos - 1).
-static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float inv_temp, uint32_t seed) {
+static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float inv_temp, uint32_t seed,
+                       EngineCancelFn cancel, void* user) {
     Spec* s = &g_spec;
     uint32_t H = e->hidden, n = K + 1;
     uint64_t rowb = (uint64_t)H * 4;
@@ -467,19 +469,31 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
                  e->n_vh, 256);
         li++;
     }
+    if (cancel && cancel(user)) return ENGINE_CANCELED;
     if (submit(e)) return -1;
     s->gpu_v += e->last_gpu_seconds;
     return 0;
 }
 
+static void spec_result(Engine* e, const uint32_t* draft, uint32_t k, uint32_t j, uint32_t nx, uint32_t* out,
+                        int* n_out, uint32_t* next) {
+    Spec* s = &g_spec;
+    for (uint32_t i = 0; i < j; i++) out[i] = engine_token_of(e, draft[i]);
+    *n_out = (int)j;
+    *next = engine_token_of(e, nx);
+    e->last_row = nx;
+    s->cycles++, s->proposed += k, s->kept += j, s->tokens += j + 1;
+}
+
 // One cycle. tok (at position pos) is the token drawn last; the tokens kept after it go to out[0..*n_out), the token
-// drawn after them to *next. max_new caps the tokens kept (out + next). Returns 0, or -1 with e->error set.
-int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32_t seed, int max_new, uint32_t* out,
-                     int* n_out, uint32_t* next) {
+// drawn after them to *next. max_new caps the tokens kept (out + next).
+int engine_spec_step_cancellable(Engine* e, uint32_t tok, int pos, float temperature, uint32_t seed, int max_new,
+                                 uint32_t* out, int* n_out, uint32_t* next, EngineCancelFn cancel, void* user) {
     Spec* s = &g_spec;
     float inv_temp = temperature > 0.0f ? 1.0f / temperature : 0.0f;
     double t0 = (double)sceKernelReadTsc() / e->tsc_freq;
     *n_out = 0;
+    if (cancel && cancel(user)) return ENGINE_CANCELED;
     if (pos + 1 > (int)e->ctx_limit) {
         fail(e, "context full (%d tokens)", pos + 1);
         return -1;
@@ -487,15 +501,17 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     uint32_t H = e->hidden;
     if ((uint32_t)pos <= s->pbase) {   // (nothing of the conversation in the head yet: one token the usual way)
         *n_out = 0;
-        return engine_run(e, &tok, 1, pos, temperature, seed, next);
+        return engine_run_cancellable(e, &tok, 1, pos, temperature, seed, next, cancel, user);
     }
     uint32_t hp = (uint32_t)pos - s->pbase;   // the head's index of pos
     if (!s->drafted) {   // the pair (carry, tok) first: the head and a draft
-        int32_t r = engine_row_of_fast(e, tok);
-        int stage_last = r < 0 || (uint32_t)r >= s->nd;
+        int32_t row = engine_row_of_fast(e, tok);
+        int stage_last = row < 0 || (uint32_t)row >= s->nd;
         if (stage_last && fetch_row(e, tok, (float*)(uintptr_t)e->staging)) return -1;
-        uint32_t rr = (uint32_t)(r < 0 ? 0 : r);
-        if (spec_draft(e, &rr, 1, hp - 1, stage_last, inv_temp, seed * 2654435761u + 17, s->kmax)) return -1;
+        uint32_t rr = (uint32_t)(row < 0 ? 0 : row);
+        int r = spec_draft(e, &rr, 1, hp - 1, stage_last, inv_temp, seed * 2654435761u + 17, s->kmax, cancel, user);
+        if (r) return r;
+        if (cancel && cancel(user)) return ENGINE_CANCELED;
     }
     volatile uint32_t* st = ST();
     uint32_t K = st[ST_STOP] && st[ST_K] == 0 ? 0 : st[ST_K];
@@ -504,17 +520,16 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     if ((int)K > max_new - 1) K = max_new > 1 ? (uint32_t)(max_new - 1) : 0;
     uint32_t d[SPEC_KMAX];
     for (uint32_t i = 0; i < K; i++) d[i] = st[ST_D + i];
-    if (spec_verify(e, tok, (uint32_t)pos, K, inv_temp, seed)) return -1;
+    int r = spec_verify(e, tok, (uint32_t)pos, K, inv_temp, seed, cancel, user);
+    if (r) return r;
     uint32_t j = st[ST_J], nx = st[ST_NEXT];
     if (j > K || nx >= e->vocab) {
         fail(e, "spec: acceptance gave j %u next %u", j, nx);
         return -1;
     }
-    for (uint32_t i = 0; i < j; i++) out[i] = engine_token_of(e, d[i]);
-    *n_out = (int)j;
-    *next = engine_token_of(e, nx);
-    e->last_row = nx;
-    s->cycles++, s->proposed += K, s->kept += j, s->tokens += j + 1;
+    if (cancel && cancel(user)) return ENGINE_CANCELED;
+    // Native callers use the verified tokens even if the following draft fails.
+    if (!cancel) spec_result(e, d, K, j, nx, out, n_out, next);
     // the head over the new pairs (h_pos+r, x_pos+r+1), r = 0..j (the last with the token just drawn), and a draft
     int stop = 0;
     for (int i = 0; i < 4; i++) stop |= s->stop_rows[i] == nx;
@@ -527,6 +542,7 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
                                        (uint64_t)0), 1, 256);
         if (j) mtp_rows(e, s->E, s->Hc + (uint64_t)H * 4, j, hp, 0);
         dispatch(e, e->k_copy, args(e, "ppu", s->Hc + (uint64_t)(j + 1) * H * 4, s->Hc, H), H / 256, 256);
+        if (cancel && cancel(user)) return ENGINE_CANCELED;
         if (submit(e)) return -1;
         s->drafted = 0;
     } else {
@@ -534,17 +550,29 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
         for (uint32_t i = 0; i < j; i++) rows[i] = d[i];
         rows[j] = nx;
         int stage_last = nx >= s->nd;
-        if (stage_last && fetch_row(e, *next, (float*)(uintptr_t)e->staging)) return -1;
+        if (stage_last && fetch_row(e, engine_token_of(e, nx), (float*)(uintptr_t)e->staging)) return -1;
         // Hc rows 1..j+1 are the h's of positions pos..pos+j: shift them to rows 0..j for spec_draft
         begin(e);
         dispatch(e, e->k_copy, args(e, "ppu", s->Hc + (uint64_t)H * 4, s->X, (j + 1) * H), (j + 1) * H / 256, 256);
         dispatch(e, e->k_copy, args(e, "ppu", s->X, s->Hc, (j + 1) * H), (j + 1) * H / 256, 256);
+        if (cancel && cancel(user)) return ENGINE_CANCELED;
         if (submit(e)) return -1;
-        if (spec_draft(e, rows, j + 1, hp, stage_last, inv_temp, seed * 2654435761u + 17, s->kmax)) return -1;
+        if (cancel && cancel(user)) return ENGINE_CANCELED;
+        r = spec_draft(e, rows, j + 1, hp, stage_last, inv_temp, seed * 2654435761u + 17, s->kmax, cancel, user);
+        if (r) return r;
+    }
+    if (cancel) {
+        if (cancel(user)) return ENGINE_CANCELED;
+        spec_result(e, d, K, j, nx, out, n_out, next);
     }
     s->wall += (double)sceKernelReadTsc() / e->tsc_freq - t0;
     e->last_gpu_seconds = 0;
     return 0;
+}
+
+int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32_t seed, int max_new, uint32_t* out,
+                     int* n_out, uint32_t* next) {
+    return engine_spec_step_cancellable(e, tok, pos, temperature, seed, max_new, out, n_out, next, NULL, NULL);
 }
 
 void spec_stats(const Engine* e, char* buf, int n) {

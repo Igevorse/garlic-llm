@@ -233,6 +233,12 @@ int engine_init(Engine* e, const char* assets_dir, ProgressFn progress, void* us
 // temperature 0 = greedy. Returns 0 and the sampled token in *next, or -1 with e->error set.
 // (n >= 4 goes through the layers in batches of up to 32 tokens, shaders/prefill.h, unless e->pf_off.)
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next);
+typedef int (*EngineCancelFn)(void* user);
+enum { ENGINE_CANCELED = 1 };
+// An opt-in stop returns ENGINE_CANCELED without a sample, with no GPU submission outstanding.
+// The conversation may be partially processed and must be discarded, not resumed.
+int engine_run_cancellable(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed,
+                           uint32_t* next, EngineCancelFn cancel, void* user);
 // The token id of an lm_head row (rows are ids unless lm_head is trimmed: Engine.ids), and the row of a token id
 // (-1 if that token is not in lm_head: it can be read but not written).
 uint32_t engine_token_of(const Engine* e, uint32_t row);
@@ -298,6 +304,8 @@ int spec_active(const Engine* e);
 // at most max_new - 1 of them) and draws the next token. Same distribution as engine_run one token at a time.
 int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32_t seed, int max_new, uint32_t* out,
                      int* n_out, uint32_t* next);
+int engine_spec_step_cancellable(Engine* e, uint32_t tok, int pos, float temperature, uint32_t seed, int max_new,
+                                 uint32_t* out, int* n_out, uint32_t* next, EngineCancelFn cancel, void* user);
 void spec_stats(const Engine* e, char* buf, int n);
 void spec_stats_reset(void);
 // T3's weights read again into their memory (after the head borrowed it).

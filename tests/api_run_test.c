@@ -1,6 +1,6 @@
 // Host test for chat/api_run.inc (the API's model side), with a mock engine and tokenizer, so the job logic runs
 // without the PS4. The real file is included as main.c includes it. Every test runs twice: one token per step
-// (engine_run), and several per step as with the MTP head (engine_spec_step).
+// (engine_run_cancellable), and several per step as with the MTP head (engine_spec_step_cancellable).
 // Build and run: gcc -std=gnu99 -Wall -Wextra -g -fsanitize=address,undefined -I chat tests/api_run_test.c chat/api_proto.c -o build/api_run_test && build/api_run_test
 #include <stdarg.h>
 #include <stdint.h>
@@ -11,6 +11,7 @@
 
 #include "api.h"
 #include "api_proto.h"
+#include "engine.h"
 
 // ---- mock model and tokenizer ----------------------------------------------------------------------------------------
 #define IM_START 1000u
@@ -19,12 +20,7 @@
 #define THINK_END 1003u
 #define EOS2 1004u
 
-typedef struct {
-    int qwen35, ctx_limit;
-    uint32_t eos, eos2;
-    char error[160];
-} MockEngine;
-static MockEngine eng = {1, 4096, 1005, EOS2, ""};
+static Engine eng = {.qwen35 = 1, .ctx_limit = 4096, .eos = 1005, .eos2 = EOS2};
 typedef struct {
     int dummy;
 } Tokenizer;
@@ -37,7 +33,6 @@ typedef struct {
 } ChatView;
 static ChatView view;
 static int fail_engine_at = -1;   // the engine fails on this call (-1: never)
-#define GARLIC_SPEC 1             // (as the 9B app: api_run.inc asks spec_active before every step)
 static int spec_on;               // the mock MTP head is on: a step keeps up to spec_keep tokens of its draft
 static int spec_keep = 2;
 static int next_pos, pos_errors;  // where the next token must go; steps given another position
@@ -50,19 +45,27 @@ static const uint32_t* script;
 static int script_len, script_k, engine_calls, prompt_len_seen;
 static char wire[1 << 16];
 static size_t wire_n;
-static int wire_fail;   // the client has gone: sends fail
-static int sends_left = -1;   // sends that still succeed (-1: all)
+static int send_calls, fail_send_at;
+static int disconnect_now, disconnect_after_send, disconnect_after_encode, disconnect_after_submit;
+static int encodes, submissions, resets;
+static uint32_t first_seed, last_seed;
 
 int api_send(int fd, const char* p, size_t n) {
     (void)fd;
-    if (wire_fail) return -1;
-    if (sends_left == 0) return -1;
-    if (sends_left > 0) sends_left--;
+    if (++send_calls == fail_send_at) return -1;
     if (wire_n + n >= sizeof(wire)) return -1;
     memcpy(wire + wire_n, p, n);
     wire_n += n;
     wire[wire_n] = 0;
     return 0;
+}
+int api_disconnected(void* ctx) {
+    ApiJob* job = ctx;
+    if (disconnect_now || (disconnect_after_send && send_calls >= disconnect_after_send) ||
+        (disconnect_after_encode && encodes >= disconnect_after_encode) ||
+        (disconnect_after_submit && submissions >= disconnect_after_submit))
+        job->disconnected = 1;
+    return job->disconnected;
 }
 const char* api_model(void) { return "Qwen3.5-9B"; }
 static void say(const char* fmt, ...) {
@@ -76,11 +79,12 @@ static void api_chat_end(void) { chat_ended++; }
 static int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max);
 // as main.c
 static int encode_into(uint32_t* ids, int n, int max, const char* text) { return n + tok_encode(&tok, text, ids + n, max - n); }
-static void engine_reset(MockEngine* e) { (void)e; }
+void engine_reset(Engine* e) { (void)e; resets++; }
 
 // one byte per token (id = byte + 1), so prompts are easy to count
 static int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max) {
     (void)t;
+    encodes++;
     int n = 0;
     for (const char* p = s; *p && n < max; p++) out[n++] = (uint8_t)*p + 1;
     return n;
@@ -106,15 +110,25 @@ static int tok_piece(const Tokenizer* t, uint32_t id, const uint8_t** bytes) {
     return 1;
 }
 
-static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, float temperature, unsigned sd,
-                      uint32_t* next) {
+static int mock_submissions(int count, EngineCancelFn cancel, void* user) {
+    for (int i = 0; i < count; i++) {
+        if (cancel(user)) return ENGINE_CANCELED;
+        submissions++;
+    }
+    return cancel(user) ? ENGINE_CANCELED : 0;
+}
+
+int engine_run_cancellable(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t sd,
+                           uint32_t* next, EngineCancelFn cancel, void* user) {
     (void)temperature;
-    (void)sd;
     engine_calls++;
+    if (engine_calls == 1) first_seed = sd;
+    last_seed = sd;
     if (engine_calls == fail_engine_at) {
         snprintf(e->error, sizeof(e->error), "mock GPU fault");
         return -1;
     }
+    if (mock_submissions((n + 7) / 8, cancel, user)) return ENGINE_CANCELED;
     if (n > 1) prompt_len_seen = n, next_pos = 0;   // the prompt (fed in one go, from position 0)
     else fed++;
     if (pos0 != next_pos) pos_errors++;
@@ -126,20 +140,21 @@ static int engine_run(MockEngine* e, const uint32_t* tokens, int n, int pos0, fl
 }
 
 // as engine_spec.inc: tok goes in at pos0, up to max_new - 1 tokens of the draft are kept, and the next one is drawn
-static int spec_active(const MockEngine* e) {
+int spec_active(const Engine* e) {
     (void)e;
     return spec_on;
 }
-static int engine_spec_step(MockEngine* e, uint32_t tk, int pos0, float temperature, unsigned sd, int max_new,
-                            uint32_t* out, int* n_out, uint32_t* next) {
+int engine_spec_step_cancellable(Engine* e, uint32_t tk, int pos0, float temperature, uint32_t sd, int max_new,
+                                 uint32_t* out, int* n_out, uint32_t* next, EngineCancelFn cancel, void* user) {
     (void)tk;
     (void)temperature;
-    (void)sd;
+    last_seed = sd;
     engine_calls++;
     if (engine_calls == fail_engine_at) {
         snprintf(e->error, sizeof(e->error), "mock GPU fault");
         return -1;
     }
+    if (mock_submissions(3, cancel, user)) return ENGINE_CANCELED;
     int k = 0;
     while (k < spec_keep && k < max_new - 1 && script_k < script_len) out[k++] = script[script_k++];
     *n_out = k;
@@ -171,6 +186,7 @@ static void run_job(const char* body, const uint32_t* sc, int sc_len) {
     script_len = sc_len;
     script_k = 0;
     engine_calls = 0;
+    send_calls = encodes = submissions = resets = 0;
     fed = 0;
     ApiJob job;
     memset(&job, 0, sizeof(job));
@@ -255,26 +271,69 @@ static void test_stream_error(void) {
 }
 
 static void test_client_gone(void) {
-    // the header and the role event go out; the client leaves before the first text event
     static const uint32_t sc[] = {'A' + 1, 'B' + 1, 'C' + 1};
-    memset(wire, 0, sizeof(wire));
-    wire_n = 0;
-    sends_left = 2;
-    script = sc;
-    script_len = 3;
-    script_k = 0;
-    engine_calls = 0;
-    ApiJob job;
-    memset(&job, 0, sizeof(job));
     const char* body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true}";
-    job.body = (char*)body;
-    job.body_len = strlen(body);
-    job.fd = 7;
-    api_job(&job);
-    sends_left = -1;
-    CHECK(engine_calls == 1);                       // the prefill only: no more tokens for a client that left
-    CHECK(strstr(wire, "data: [DONE]") == NULL);
-    CHECK(pos == 0);
+    for (int i = 1; i <= 3; i++) {
+        fail_send_at = i;   // headers, role, or first content event
+        run_job(body, sc, 3);
+        CHECK(engine_calls == 1 && send_calls == i && pos == 0);
+        CHECK(!strstr(wire, "data: [DONE]") && !strstr(wire, "\"content\":\"A\""));
+    }
+    fail_send_at = 4;   // terminal chunk fails after first content succeeded
+    run_job(body, sc, 1);
+    CHECK(send_calls == 4 && strstr(wire, "\"content\":\"A\"") && !strstr(wire, "data: [DONE]"));
+    fail_send_at = 0;
+}
+
+static void test_transport_cancel(void) {
+    const char* json = "{\"messages\":[{\"role\":\"user\",\"content\":\"first\"},"
+                       "{\"role\":\"assistant\",\"content\":\"second\"}],\"seed\":77}";
+    const char* sse = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true}";
+    static const uint32_t text[] = {'A' + 1, 'B' + 1, 'C' + 1, 'D' + 1};
+    int begun = chat_begun, ended = chat_ended, replies = chat_replies;
+    disconnect_now = 1;
+    run_job(json, text, 4);
+    disconnect_now = 0;
+    CHECK(encodes == 0 && resets == 0 && engine_calls == 0 && send_calls == 0);
+    CHECK(chat_begun == begun && chat_ended == ended);
+
+    disconnect_after_encode = 4;   // first message's role, newline, content and trailing newline
+    run_job(json, text, 4);
+    disconnect_after_encode = 0;
+    CHECK(encodes == 4 && resets == 0 && engine_calls == 0 && send_calls == 0);
+    CHECK(chat_begun == begun && chat_ended == ended);
+
+    disconnect_after_submit = 2;
+    run_job(sse, text, 4);
+    disconnect_after_submit = 0;
+    CHECK(submissions == 2 && engine_calls == 1 && resets == 1 && send_calls == 0);
+    CHECK(chat_begun == begun + 1 && chat_ended == ended + 1 && chat_replies == replies && pos == 0);
+
+    run_job(json, text, 4);
+    int prefill_batches = (prompt_len_seen + 7) / 8;
+    CHECK(first_seed == 77 && last_seed == 77u + (uint32_t)engine_calls - 1);
+    CHECK(strstr(wire, "\"content\":\"ABCD\"") && fed == 4);
+
+    disconnect_after_submit = prefill_batches + 1;
+    run_job(json, text, 4);
+    disconnect_after_submit = 0;
+    CHECK(send_calls == 0 && engine_calls == 2 && submissions == prefill_batches + 1 && fed == 0);
+    CHECK(first_seed == 77 && last_seed == 78 && pos == 0);
+
+    disconnect_after_send = 3;   // reset while the first content write is underway
+    run_job(sse, text, 4);
+    disconnect_after_send = 0;
+    CHECK(engine_calls == 2 && send_calls == 3 && submissions == (prompt_len_seen + 7) / 8);
+    CHECK(strstr(wire, "\"content\":\"A\"") && !strstr(wire, "data: [DONE]") && !strstr(wire, "\"content\":\"B\""));
+
+    static const uint32_t split[] = {500, 501, 'A' + 1};
+    disconnect_after_submit = (prompt_len_seen + 7) / 8 + 1;
+    run_job(sse, split, 3);
+    disconnect_after_submit = 0;
+    CHECK(engine_calls == 2 && send_calls == 2 && !strstr(wire, "data: [DONE]"));
+    run_job(sse, split, 3);
+    CHECK(strstr(wire, "\"content\":\"\xc3\xa9\"") && strstr(wire, "data: [DONE]"));
+    CHECK(chat_begun == chat_ended);
 }
 
 // Several tokens per step: the reply is the same, in fewer steps, and never past max_tokens.
@@ -388,13 +447,19 @@ static void test_utf8(void) {
 
 int main(void) {
     test_utf8();
-    for (spec_on = 0; spec_on <= 1; spec_on++) {
+#ifdef GARLIC_SPEC
+    const int max_spec = 1;
+#else
+    const int max_spec = 0;
+#endif
+    for (spec_on = 0; spec_on <= max_spec; spec_on++) {
         test_completion();
         test_length();
         test_stream();
         test_errors();
         test_stream_error();
         test_client_gone();
+        test_transport_cancel();
         test_spec();
         test_stop();
         test_long_prompt();

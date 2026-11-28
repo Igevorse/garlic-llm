@@ -22,26 +22,36 @@ static size_t api_utf8_whole(const uint8_t* p, size_t n) {
     return n;
 }
 
-// one server-sent event; -1 if the client went away
-static int api_send_event(int fd, const char* json) {
+static int api_job_send(ApiJob* job, const char* bytes, size_t n) {
+    if (api_disconnected(job)) return -1;
+    if (!api_send(job->fd, bytes, n)) return 0;
+    job->disconnected = 1;
+    return -1;
+}
+
+// One server-sent event; -1 if it cannot be built or sent.
+static int api_send_event(ApiJob* job, const Sb* json) {
+    if (!json->p || json->oom) return -1;
     Sb s;
     sb_init(&s);
     sb_str(&s, "data: ");
-    sb_str(&s, json);
+    sb_str(&s, json->p);
     sb_str(&s, "\n\n");
-    int r = s.p && !s.oom ? api_send(fd, s.p, s.n) : -1;
+    int r = s.p && !s.oom ? api_job_send(job, s.p, s.n) : -1;
     sb_free(&s);
     return r;
 }
 
 // Builds the prompt: each message as <|im_start|>role\ncontent<|im_end|>\n, then the assistant's turn with the empty
 // thought block (as the chat does, enable_thinking=false). Returns the number of ids, -1 if a message is malformed,
-// or -2 if the messages do not fit API_IDS. The limit counts tokens, not bytes: a long conversation may use the
-// whole context. (Every token stands for one byte or more, so the tail after the messages always fits API_TAIL.)
-static int api_prompt(const JNode* pool, const ChatRequest* cr) {
+// -2 if the messages do not fit API_IDS, or API_PROMPT_CANCELED. The limit counts tokens, not bytes: a long
+// conversation may use the whole context. The tail after the messages always fits API_TAIL.
+enum { API_PROMPT_CANCELED = -3 };
+static int api_prompt(ApiJob* job, const JNode* pool, const ChatRequest* cr) {
     const int cap = API_IDS - API_TAIL;   // where the messages must end
     int n = 0;
     for (int m = pool[cr->messages].first; m >= 0; m = pool[m].next) {
+        if (api_disconnected(job)) return API_PROMPT_CANCELED;
         Sb content;
         sb_init(&content);
         char role[16] = "user";
@@ -76,7 +86,8 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr) {
     return n;
 }
 
-static void api_error(int fd, const char* status_line, const char* message, const char* type, const char* code) {
+static void api_error(ApiJob* job, const char* status_line, const char* message, const char* type, const char* code) {
+    if (api_disconnected(job)) return;
     Sb s;
     sb_init(&s);
     api_json_error(&s, message, type, code);
@@ -86,38 +97,45 @@ static void api_error(int fd, const char* status_line, const char* message, cons
     sb_str(&h, "\r\nContent-Type: application/json\r\nContent-Length: ");
     sb_int(&h, (long long)s.n);
     sb_str(&h, "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
-    if (h.p && s.p && api_send(fd, h.p, h.n) == 0) api_send(fd, s.p, s.n);
+    if (h.p && !h.oom && s.p && !s.oom && !api_job_send(job, h.p, h.n)) api_job_send(job, s.p, s.n);
     sb_free(&h);
     sb_free(&s);
 }
 
+static void api_finish_chat(void) {
+    // Neither a completed nor a partially processed API conversation is used by native chat.
+    pos = 0;
+    need_close = 0;
+    api_chat_end();
+}
+
 static void api_job(ApiJob* job) {
     static unsigned api_count;
+    if (api_disconnected(job)) return;
     JNode* pool = malloc(sizeof(JNode) * API_MAX_NODES);
     ChatRequest cr;
     const char* err = NULL;
     if (!pool || api_chat_parse(job->body, job->body_len, pool, API_MAX_NODES, &cr, &err)) {
         free(pool);
-        api_error(job->fd, "HTTP/1.1 400 Bad Request", err ? err : "Out of memory.", "invalid_request_error",
+        api_error(job, "HTTP/1.1 400 Bad Request", err ? err : "Out of memory.", "invalid_request_error",
                   "invalid_body");
         return;
     }
-    int n = api_prompt(pool, &cr);
+    int n = api_prompt(job, pool, &cr);
+    free(pool);
+    if (n == API_PROMPT_CANCELED || api_disconnected(job)) return;
     if (n == -1) {
-        free(pool);
-        api_error(job->fd, "HTTP/1.1 400 Bad Request", "A message is malformed: it needs a 'role', and 'content' must "
+        api_error(job, "HTTP/1.1 400 Bad Request", "A message is malformed: it needs a 'role', and 'content' must "
                   "be a string or an array of parts.", "invalid_request_error", "invalid_body");
         return;
     }
     if (n < 0) {
-        free(pool);
-        api_error(job->fd, "HTTP/1.1 400 Bad Request", "The messages do not fit the context window.",
+        api_error(job, "HTTP/1.1 400 Bad Request", "The messages do not fit the context window.",
                   "invalid_request_error", "context_length_exceeded");
         return;
     }
-    free(pool);
     if (n + cr.max_tokens + 2 > (int)eng.ctx_limit) {
-        api_error(job->fd, "HTTP/1.1 400 Bad Request", "The messages and max_tokens do not fit the context window.",
+        api_error(job, "HTTP/1.1 400 Bad Request", "The messages and max_tokens do not fit the context window.",
                   "invalid_request_error", "context_length_exceeded");
         return;
     }
@@ -137,26 +155,32 @@ static void api_job(ApiJob* job) {
     long long created = (long long)time(NULL);
     say("api: prompt of %d tokens, up to %d new, T %.2f%s", n, cr.max_tokens, cr.temperature,
         cr.stream ? ", streamed" : "");
+    if (api_disconnected(job)) {
+        api_finish_chat();
+        return;
+    }
     engine_reset(&eng);
-    if (engine_run(&eng, api_ids, n, 0, (float)cr.temperature, seed++, &next_token)) {
-        api_error(job->fd, "HTTP/1.1 500 Internal Server Error", eng.error, "server_error", NULL);
-        pos = 0;
-        api_chat_end();
+    int result = engine_run_cancellable(&eng, api_ids, n, 0, (float)cr.temperature, seed++, &next_token,
+                                        api_disconnected, job);
+    if (result) {
+        if (result != ENGINE_CANCELED)
+            api_error(job, "HTTP/1.1 500 Internal Server Error", eng.error, "server_error", NULL);
+        api_finish_chat();
         return;
     }
     pos = n;
 
-    int fd = job->fd, streamed = 0, client_gone = 0, error = 0;
-    if (cr.stream) {
+    int streamed = cr.stream, response_error = 0, error = 0;
+    if (streamed) {
         const char* h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                         "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        if (api_send(fd, h, strlen(h))) client_gone = 1;
-        streamed = 1;
-        Sb first;
-        sb_init(&first);
-        api_json_chunk(&first, id, model, created, "assistant", "", 0, NULL);
-        if (!client_gone && first.p && api_send_event(fd, first.p)) client_gone = 1;
-        sb_free(&first);
+        if (!api_job_send(job, h, strlen(h))) {
+            Sb first;
+            sb_init(&first);
+            api_json_chunk(&first, id, model, created, "assistant", "", 0, NULL);
+            response_error = api_send_event(job, &first) && !job->disconnected;
+            sb_free(&first);
+        }
     }
 
     Sb text, pend;   // the reply (all of it), and the bytes of the last tokens not yet a whole character
@@ -170,8 +194,8 @@ static void api_job(ApiJob* job) {
     int nq = 1, iq = 0;
     q[0] = next_token;
     double t0 = now();
-    api_chat_reply();
-    while (produced < cr.max_tokens) {
+    if (!response_error && !api_disconnected(job)) api_chat_reply();
+    while (produced < cr.max_tokens && !response_error && !api_disconnected(job)) {
         uint32_t t = q[iq++];
         if (t == IM_END || t == eng.eos2 || t == eng.eos) {
             finish = "stop";
@@ -184,20 +208,21 @@ static void api_job(ApiJob* job) {
             sb_add(&text, (const char*)bytes, nb);
             sb_add(&pend, (const char*)bytes, nb);
         }
-        if (streamed && pend.n) {
+        response_error = text.oom || pend.oom;
+        if (!response_error && streamed && pend.n) {
             size_t whole = api_utf8_whole((const uint8_t*)pend.p, pend.n);
             if (whole) {
                 Sb ev;
                 sb_init(&ev);
                 api_json_chunk(&ev, id, model, created, NULL, pend.p, whole, NULL);
-                if (ev.p && api_send_event(fd, ev.p)) client_gone = 1;
+                response_error = api_send_event(job, &ev) && !job->disconnected;
                 sb_free(&ev);
                 memmove(pend.p, pend.p + whole, pend.n - whole);
                 pend.n -= whole;
                 pend.p[pend.n] = 0;
             }
         }
-        if (client_gone || produced == cr.max_tokens) break;
+        if (job->disconnected || response_error || produced == cr.max_tokens) break;
         if (iq < nq) continue;   // (the next token is one the last step kept)
         if (api_chat_step(produced)) {   // Circle: the reply ends here, cut short as by max_tokens
             stopped = 1;
@@ -206,15 +231,15 @@ static void api_job(ApiJob* job) {
         int ne = 0;   // tokens of the draft this step keeps
 #ifdef GARLIC_SPEC
         if (spec_active(&eng)) {   // (never more than max_tokens: the step keeps at most what is left of them)
-            if (engine_spec_step(&eng, t, pos, (float)cr.temperature, seed++, cr.max_tokens - produced + 1, q, &ne,
-                                 &next_token)) {
-                error = 1;
-                break;
-            }
+            result = engine_spec_step_cancellable(&eng, t, pos, (float)cr.temperature, seed++,
+                                                  cr.max_tokens - produced + 1, q, &ne, &next_token,
+                                                  api_disconnected, job);
         } else
 #endif
-        if (engine_run(&eng, &t, 1, pos, (float)cr.temperature, seed++, &next_token)) {
-            error = 1;
+        result = engine_run_cancellable(&eng, &t, 1, pos, (float)cr.temperature, seed++, &next_token,
+                                        api_disconnected, job);
+        if (result) {
+            error = result != ENGINE_CANCELED;
             break;
         }
         pos += 1 + ne;
@@ -222,28 +247,27 @@ static void api_job(ApiJob* job) {
         nq = ne + 1, iq = 0;
     }
     double dt = now() - t0;
-    say("api: %d tokens in %.1f s (%.1f tokens/s), %s", produced, dt, dt > 0 ? produced / dt : 0.0,
-        error ? "engine error" : stopped ? "stopped on the console" : finish);
 
     if (streamed) {
-        if (!client_gone && !error) {
+        if (!response_error && !error && !api_disconnected(job)) {
             Sb last;
             sb_init(&last);
             api_json_chunk(&last, id, model, created, NULL, "", 0, finish);
-            if (last.p) api_send_event(fd, last.p);
+            int sent = api_send_event(job, &last) == 0;
+            response_error = !sent && !job->disconnected;
             sb_free(&last);
-            api_send(fd, "data: [DONE]\n\n", 14);
+            if (sent) api_job_send(job, "data: [DONE]\n\n", 14);
         }
-        if (error && !client_gone) {   // the headers are out: the error goes in the stream
+        if (error && !api_disconnected(job)) {   // the headers are out: the error goes in the stream
             Sb e;
             sb_init(&e);
             api_json_error(&e, eng.error, "server_error", NULL);
-            if (e.p) api_send_event(fd, e.p);
+            api_send_event(job, &e);
             sb_free(&e);
         }
     } else if (error) {
-        api_error(fd, "HTTP/1.1 500 Internal Server Error", eng.error, "server_error", NULL);
-    } else {
+        api_error(job, "HTTP/1.1 500 Internal Server Error", eng.error, "server_error", NULL);
+    } else if (!response_error && !api_disconnected(job)) {
         Sb body, head;
         sb_init(&body);
         sb_init(&head);
@@ -254,14 +278,15 @@ static void api_job(ApiJob* job) {
         sb_str(&head, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
         sb_int(&head, (long long)body.n);
         sb_str(&head, "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
-        if (head.p && body.p && api_send(fd, head.p, head.n) == 0) api_send(fd, body.p, body.n);
+        response_error = !head.p || head.oom || !body.p || body.oom;
+        if (!response_error && !api_job_send(job, head.p, head.n)) api_job_send(job, body.p, body.n);
         sb_free(&body);
         sb_free(&head);
     }
     sb_free(&text);
     sb_free(&pend);
-    // the engine's state is this request's; the conversation on screen starts again at position 0
-    pos = 0;
-    need_close = 0;
-    api_chat_end();
+    say("api: %d tokens in %.1f s (%.1f tokens/s), %s", produced, dt, dt > 0 ? produced / dt : 0.0,
+        error ? "engine error" : job->disconnected ? "the client left" : response_error ? "response error" :
+        stopped ? "stopped on the console" : finish);
+    api_finish_chat();
 }
