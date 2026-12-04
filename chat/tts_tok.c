@@ -15,26 +15,60 @@ static uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
 int ttstok_load(TtsTok* t, const uint8_t* d, size_t n) {
     memset(t, 0, sizeof(*t));
     if (n < 8 || memcmp(d, "PTT2", 4)) return -1;
-    const uint8_t* p = d + 4;
-    t->n_vocab = rd32(p), p += 4;
-    t->vocab = malloc(t->n_vocab * sizeof(*t->vocab));
-    for (uint32_t i = 0; i < t->n_vocab; i++) t->vocab[i] = p, p += 1 + p[0];
-    t->n_merges = rd32(p), p += 4;
-    t->merges = p, p += t->n_merges * 6;
-    t->n_added = rd32(p), p += 4;
-    t->added = malloc(t->n_added * sizeof(*t->added));
-    for (uint32_t i = 0; i < t->n_added; i++) t->added[i] = p, p += 3 + p[2];
-    t->n_lower = rd32(p), p += 4;
-    t->lower = p, p += t->n_lower * 8;
-    t->n_nfkd = rd32(p), p += 4;
-    t->nfkd = malloc(t->n_nfkd * sizeof(*t->nfkd));
-    for (uint32_t i = 0; i < t->n_nfkd; i++) t->nfkd[i] = p, p += 5 + 4 * p[4];
-    t->n_ccc = rd32(p), p += 4;
-    t->ccc = p, p += t->n_ccc * 8;
-    t->n_wr = rd32(p), p += 4;
-    t->wr = p, p += t->n_wr * 8;
+    const uint8_t* p = d + 4, *end = d + n;
+#define REQUIRE(bytes) do { if ((size_t)(end - p) < (bytes)) goto bad; } while (0)
+#define COUNT(field, stride) do { \
+    REQUIRE(4); \
+    t->field = rd32(p); \
+    p += 4; \
+    if (t->field > (size_t)(end - p) / (stride)) goto bad; \
+} while (0)
+    COUNT(n_vocab, 1);
+    t->vocab = calloc(t->n_vocab, sizeof(*t->vocab));
+    if (t->n_vocab <= 255 || !t->vocab) goto bad;
+    for (uint32_t i = 0; i < t->n_vocab; i++) {
+        REQUIRE(1);
+        size_t len = 1u + p[0];
+        REQUIRE(len);
+        t->vocab[i] = p, p += len;
+    }
+    COUNT(n_merges, 6);
+    t->merges = p, p += (size_t)t->n_merges * 6;
+    COUNT(n_added, 3);
+    t->added = calloc(t->n_added, sizeof(*t->added));
+    if (t->n_added && !t->added) goto bad;
+    for (uint32_t i = 0; i < t->n_added; i++) {
+        REQUIRE(3);
+        size_t len = 3u + p[2];
+        REQUIRE(len);
+        t->added[i] = p, p += len;
+    }
+    COUNT(n_lower, 8);
+    t->lower = p, p += (size_t)t->n_lower * 8;
+    COUNT(n_nfkd, 5);
+    t->nfkd = calloc(t->n_nfkd, sizeof(*t->nfkd));
+    if (t->n_nfkd && !t->nfkd) goto bad;
+    for (uint32_t i = 0; i < t->n_nfkd; i++) {
+        REQUIRE(5);
+        size_t len = 5u + 4u * p[4];
+        REQUIRE(len);
+        t->nfkd[i] = p, p += len;
+    }
+    COUNT(n_ccc, 8);
+    t->ccc = p, p += (size_t)t->n_ccc * 8;
+    COUNT(n_wr, 8);
+    t->wr = p, p += (size_t)t->n_wr * 8;
+    REQUIRE(0x10000 / 8);
     t->word_bits = p;
-    return (size_t)(p + 0x10000 / 8 - d) <= n ? 0 : -1;
+#undef COUNT
+#undef REQUIRE
+    return 0;
+bad:
+    free(t->vocab);
+    free(t->added);
+    free(t->nfkd);
+    memset(t, 0, sizeof(*t));
+    return -1;
 }
 
 // ---- UTF-8 ----

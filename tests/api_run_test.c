@@ -12,6 +12,7 @@
 
 #include "api.h"
 #include "api_proto.h"
+#include "tokenizer.h"
 
 // ---- mock model and tokenizer ----------------------------------------------------------------------------------------
 #define IM_START 1000u
@@ -42,9 +43,6 @@ static int engine_state_copy(MockEngine* e, uint64_t buf, int save) {
     else restores++, restored_at = -2;   // (the next prompt call says where it goes on)
     return 0;
 }
-typedef struct {
-    int dummy;
-} Tokenizer;
 static Tokenizer tok;
 static int pos, need_close, hist_n, hist_done, thinking, think_turn, sys_pre, msgs_cleared;
 static unsigned seed = 1;
@@ -111,19 +109,26 @@ static void api_chat_reply(void) {   // (the reply begins with the token the pro
 }
 static int api_chat_step(int produced) { return stop_at >= 0 && produced >= stop_at; }
 static void api_chat_end(void) { chat_ended++, prompt_phase = 0; }
-static int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max);
 // as main.c
 static int encode_into(uint32_t* ids, int n, int max, const char* text) { return n + tok_encode(&tok, text, ids + n, max - n); }
 static void engine_reset(MockEngine* e) { (void)e; }
 
 // one byte per token (id = byte + 1), so prompts are easy to count
-static int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max) {
+int tok_encode(const Tokenizer* t, const char* s, uint32_t* out, int max) {
     (void)t;
     int n = 0;
     for (const char* p = s; *p && n < max; p++) out[n++] = (uint8_t)*p + 1;
     return n;
 }
-static int tok_piece(const Tokenizer* t, uint32_t id, const uint8_t** bytes) {
+static int encode_fault;
+int tok_encode_complete(const Tokenizer* t, const char* s, size_t len, uint32_t* out, int max) {
+    (void)t;
+    if (encode_fault) return encode_fault;
+    if (len > (size_t)max) return TOK_ENCODE_FULL;
+    for (size_t i = 0; i < len; i++) out[i] = (uint8_t)s[i] + 1;
+    return (int)len;
+}
+int tok_piece(const Tokenizer* t, uint32_t id, const uint8_t** bytes) {
     (void)t;
     static const uint8_t e_lead[] = {0xC3}, e_tail[] = {0xA9};
     if (id == 500) {
@@ -330,6 +335,16 @@ static void test_errors(void) {
     CHECK(strncmp(wire, "HTTP/1.1 500", 12) == 0);
     CHECK(strstr(wire, "mock GPU fault") != NULL);
     CHECK(pos == 0);
+
+    for (int r = TOK_ENCODE_NOMEM; r >= TOK_ENCODE_ERROR; r--) {
+        encode_fault = r;
+        int begun_before = chat_begun;
+        run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true}", NULL, 0);
+        CHECK(starts(wire, "HTTP/1.1 500 Internal Server Error") && strstr(wire, "\"code\":\"tokenization_error\""));
+        CHECK(!strstr(wire, "context_length_exceeded") && !strstr(wire, "data: [DONE]"));
+        CHECK(engine_calls == 0 && chat_begun == begun_before);
+    }
+    encode_fault = 0;
 }
 
 static void test_stream_error(void) {
@@ -449,10 +464,10 @@ static const char* long_body(int text_bytes, int empty_messages, int max_tokens)
 static void test_long_prompt(void) {
     int cleared = msgs_cleared, begun = chat_begun;
     // many messages without text after a long one: once more ids than api_ids holds (it used to write past it)
-    run_job(long_body(15000, 509, 1), NULL, 0);
+    run_job(long_body(API_IDS - 8 - 7, 3, 1), NULL, 0);
     CHECK(strncmp(wire, "HTTP/1.1 400 Bad Request", 23) == 0);
     CHECK(strstr(wire, "context_length_exceeded") != NULL);
-    CHECK(strstr(error_message(), "However, your messages take more than 16256 tokens.") != NULL);
+    CHECK(strstr(error_message(), "However, your messages take more than 24576 tokens.") != NULL);
     CHECK(engine_calls == 0);
     CHECK(msgs_cleared == cleared && chat_begun == begun);
 
@@ -466,7 +481,7 @@ static void test_long_prompt(void) {
     CHECK(strstr(wire, "\"content\":\"OK\"") != NULL);
 
     // text that does not fit the ids at all (the encoder stops at the limit: never a cut prompt)
-    run_job(long_body(16400, 0, 1), NULL, 0);
+    run_job(long_body(API_IDS + 1, 0, 1), NULL, 0);
     CHECK(strstr(wire, "context_length_exceeded") != NULL);
     eng.ctx_limit = 4096;
 
@@ -475,6 +490,45 @@ static void test_long_prompt(void) {
     CHECK(strncmp(wire, "HTTP/1.1 400 Bad Request", 23) == 0);
     CHECK(strstr(wire, "invalid_body") != NULL);
     CHECK(strstr(wire, "context_length_exceeded") == NULL);
+}
+
+static const char* padded_body(int text_bytes, const char* suffix) {
+    size_t n = (size_t)sprintf(big, "{\"messages\":[{\"role\":\"user\",\"content\":\"");
+    memset(big + n, 'x', (size_t)text_bytes);
+    strcpy(big + n + text_bytes, suffix);
+    return big;
+}
+
+static void test_context_boundaries(void) {
+    static const uint32_t sc[] = {'O' + 1, 'K' + 1};
+    static const int windows[] = {TEXT_CONTEXT_16K, TEXT_CONTEXT_20K, TEXT_CONTEXT_24K};
+    // User and assistant wrappers take 25 tokens with this tokenizer.
+    for (unsigned i = 0; i < sizeof(windows) / sizeof(*windows); i++) {
+        int window = windows[i];
+        eng.ctx_limit = window;
+        run_job(long_body(window - 28, 0, 1), sc, 2);
+        CHECK(starts(wire, "HTTP/1.1 200 OK") && prompt_len_seen == window - 3);
+        run_job(long_body(window - 27, 0, 1), sc, 2);
+        CHECK(starts(wire, "HTTP/1.1 400 Bad Request") && strstr(wire, "context_length_exceeded") && !engine_calls);
+    }
+
+    // With no explicit max, the last available answer token is used, and a requested reasoning turn falls back.
+    run_job(padded_body(API_IDS - 28, "\"}],\"think\":true}"), sc, 2);
+    CHECK(starts(wire, "HTTP/1.1 200 OK") && prompt_len_seen == API_IDS - 3);
+    CHECK(!strstr(wire, "reasoning_content") && strstr(wire, "\"completion_tokens\":1,"));
+    run_job(padded_body(API_IDS - 27, "\"}]}"), sc, 2);
+    CHECK(strstr(wire, "context_length_exceeded") && !engine_calls);
+
+    run_job(long_body(API_IDS - 25, 0, 1), sc, 2);
+    CHECK(strstr(error_message(), "(24576 in the messages, 1 in the completion)") && !engine_calls);
+    run_job(long_body(API_IDS - 24, 0, 1), sc, 2);
+    CHECK(strstr(error_message(), "messages take more than 24576 tokens") && !engine_calls);
+
+    run_job(long_body(API_IDS - 16384 - 27, 0, 16384), sc, 2);
+    CHECK(starts(wire, "HTTP/1.1 200 OK") && prompt_len_seen == API_IDS - 16384 - 2);
+    run_job(long_body(1, 0, 16385), sc, 2);
+    CHECK(strstr(wire, "invalid_body") && strstr(error_message(), "from 1 to 16384") && !engine_calls);
+    eng.ctx_limit = 4096;
 }
 
 // A whole reply cut by max_tokens between the two halves of "é" ends before it: the JSON stays valid UTF-8.
@@ -663,13 +717,15 @@ static void test_tools(void) {
 static void test_tool_results(void) {
     static const uint32_t plain[] = {'1' + 1, '8' + 1};
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},"
-            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+            "{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"Quote <tool_call> as text.\","
+            "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
             "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Lima\\\"}\"}}]},"
             "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"18 C\"},"
             "{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"sunny\"}]," WEATHER_TOOL "}", plain, 2);
     const char* p = prompt_text(prompt_len_seen);
     // (the mock's <think> and </think> are <|im_start|> + 2 and + 3)
-    CHECK(strstr(p, "<S:0>user\nWeather?<S:1>\n<S:0>assistant\n<S:2>\n\n<S:3>\n\n<S:13>\n<function=get_weather>\n"
+    CHECK(strstr(p, "<S:0>user\nWeather?<S:1>\n<S:0>assistant\n<S:2>\nQuote <tool_call> as text.\n<S:3>\n\n"
+                    "<S:13>\n<function=get_weather>\n"
                     "<parameter=city>\nLima\n</parameter>\n</function>\n<S:14><S:1>\n"
                     "<S:0>user\n<S:21>\n18 C\n<S:22>\n<S:21>\nsunny\n<S:22><S:1>\n<S:0>assistant\n") != NULL);
     CHECK(strstr(wire, "\"content\":\"18\"") != NULL);
@@ -684,6 +740,34 @@ static void test_tool_choice(void) {
     CHECK(strstr(p, "<S:0>assistant\n<S:2>\n\n<S:3>\n\n<S:13>\n<function=get_weather>\n") != NULL);
     CHECK(strstr(wire, "\"arguments\":\"{\\\"city\\\":\\\"Cusco\\\"}\"") != NULL);
     CHECK(strstr(wire, "\"finish_reason\":\"tool_calls\"") != NULL);
+}
+
+static void test_tool_context_boundary(void) {
+    const char* suffix = "\"},{\"role\":\"assistant\",\"reasoning_content\":\"In Lima\",\"tool_calls\":["
+                         "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
+                         "{\"role\":\"tool\",\"content\":\"sunny\"}]," WEATHER_TOOL ",\"think\":true,"
+                         "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}},"
+                         "\"max_tokens\":128}";
+    int k = reply_of("<parameter=city>\nCusco\n</parameter>\n</function>\n#");
+    eng.ctx_limit = TEXT_CONTEXT_24K;
+    run_job(padded_body(1, suffix), reply_sc, k);
+    CHECK(starts(wire, "HTTP/1.1 200 OK"));
+    int overhead = prompt_len_seen - 1;
+    int exact = API_IDS - 128 - 2 - overhead;
+    run_job(padded_body(exact, suffix), reply_sc, k);
+    const char* p = prompt_text(prompt_len_seen);
+    CHECK(prompt_len_seen == API_IDS - 130 && strstr(wire, "\"finish_reason\":\"tool_calls\""));
+    CHECK(strstr(p, "<S:2>\nIn Lima\n<S:3>") && strstr(p, "<S:21>\nsunny\n<S:22>"));
+    CHECK(strstr(p, "<S:0>assistant\n<S:2>\n\n<S:3>\n\n<S:13>\n<function=get_weather>\n"));
+    run_job(padded_body(exact + 1, suffix), reply_sc, k);
+    CHECK(strstr(wire, "context_length_exceeded") && strstr(error_message(), "The schema sent") && !engine_calls);
+    run_job(padded_body(API_IDS - overhead + 1, suffix), reply_sc, k);
+    CHECK(strstr(error_message(), "messages take more than 24576 tokens") && !engine_calls);
+
+    // Reasoning fits above 16K when it is requested and no call is forced.
+    run_job(padded_body(API_IDS - 1024, "\"}],\"think\":true,\"max_tokens\":2}"), think_sc, THINK_SC_LEN);
+    CHECK(prompt_len_seen > TEXT_CONTEXT_16K && strstr(wire, "\"reasoning_content\":\"ab\""));
+    eng.ctx_limit = 4096;
 }
 
 // ---- what agent clients send and expect ------------------------------------------------------------------------------
@@ -864,6 +948,20 @@ static void test_kept_state(void) {
             "{\"role\":\"tool\",\"content\":\"18 C\"}]," WEATHER_TOOL "}", plain, 2);
     CHECK(kept > 0 && restores == 1 && restored_at == kept && saves == 0 && api_snap_n == kept);
 
+    eng.ctx_limit = TEXT_CONTEXT_24K;
+    run_job(long_body(API_IDS - 28, 0, 1), plain, 2);
+    kept = API_IDS - 9;   // exact fit, six tokens after the assistant boundary
+    CHECK(api_snap_n == kept && saves == 1 && restores == 0);
+    run_job(long_body(API_IDS - 27, 0, 1), plain, 2);
+    CHECK(strstr(wire, "context_length_exceeded") && !engine_calls && api_snap_n == kept);
+    run_job(long_body(API_IDS - 28, 0, 1), plain, 2);
+    CHECK(restores == 1 && restored_at == kept && prompt_len_seen == 6);
+    long_body(API_IDS - 28, 0, 1);
+    strchr(big, 'x')[API_IDS - 29] = 'z';   // mismatch beyond 16K must not restore the old state
+    run_job(big, plain, 2);
+    CHECK(restores == 0 && saves == 1 && prompt_len_seen == API_IDS - 3);
+    eng.ctx_limit = 4096;
+
     eng.asr.ws_end = 0;   // no room: nothing is kept
     api_snap_n = 0;
     run_job("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", plain, 2);
@@ -890,6 +988,7 @@ int main(void) {
         test_spec();
         test_stop();
         test_long_prompt();
+        test_context_boundaries();
         test_cut_char();
         test_think_request();
         test_think_who();
@@ -900,6 +999,7 @@ int main(void) {
         test_tools();
         test_tool_results();
         test_tool_choice();
+        test_tool_context_boundary();
         test_usage();
         test_default_max();
         test_tools_too_long();

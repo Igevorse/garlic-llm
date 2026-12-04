@@ -8,7 +8,10 @@
 // for Qwen3.5, shaders/qwen35.cl, whose DeltaNet layers replace attention by conv + delta rule).
 
 #include "engine.h"
+#include "context_layout.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
@@ -59,10 +62,17 @@ static uint64_t pf_a_floats, pf_h_floats;   // sizes of the batched prompt's buf
 // speculative decoding with the MTP head (engine_spec.inc, at the end)
 int spec_active(const Engine* e);
 static void spec_reset(Engine* e);
-static void spec_prefill(Engine* e, uint64_t stage, uint32_t n, uint32_t pos0);
+static int spec_prefill(Engine* e, uint64_t stage, uint32_t n, uint32_t pos0);
 uint64_t spec_carry(void);
+static int spec_context_fits(Engine* e, const char* dir, uint64_t loan_size);
 #endif
 static int gpu_selftest(Engine* e);   // (after begin)
+static int t3_layout(Engine* e, T3* t, uint64_t gpu_size, uint64_t* cursor);
+static uint64_t t3_pf_bytes(void);
+static int asr_layout(Engine* e, Asr* a, int model, uint64_t direct_weights, uint32_t frames, uint64_t* cursor);
+static int asr_discard(Engine* e);
+
+enum { ASR_MAX_FRAMES = 400, ASR_MIN_FRAMES = 50, ASR_FRAME_BYTES = 143360, ASR_FIXED_BUDGET = 256 << 10 };
 
 static void fail(Engine* e, const char* fmt, ...) {
     va_list ap;
@@ -76,7 +86,7 @@ static void fail(Engine* e, const char* fmt, ...) {
 
 // Where a weights file is: inside the package (/app0/models, the all-in-one PKG) or, with an app-only package, at the
 // path its index names (in /data). The first one that exists; path (129 bytes or more) is rewritten in place.
-static void weights_locate(char* path) {
+static void weights_find(char* path) {
     const char* base = strrchr(path, '/');
     char in_pkg[129];
     snprintf(in_pkg, sizeof(in_pkg), "/app0/models/%s", base ? base + 1 : path);
@@ -85,6 +95,10 @@ static void weights_locate(char* path) {
         close(f);
         strcpy(path, in_pkg);
     }
+}
+
+static void weights_locate(char* path) {
+    weights_find(path);
     say("weights: %s", path);
 }
 
@@ -104,6 +118,10 @@ static uint8_t* read_file(const char* path, size_t* size) {
     int f = open(path, O_RDONLY);
     if (f < 0) return NULL;
     off_t n = lseek(f, 0, SEEK_END);
+    if (n < 0 || (uint64_t)n > SIZE_MAX) {
+        close(f);
+        return NULL;
+    }
     lseek(f, 0, SEEK_SET);
     uint8_t* buf = malloc(n);
     size_t done = 0;
@@ -121,11 +139,21 @@ static uint8_t* read_file(const char* path, size_t* size) {
     return buf;
 }
 
-static uint64_t gpu_alloc(Engine* e, uint64_t size) {
-    uint64_t off = (e->next + 255) & ~255ull;
-    if (off + size > e->mem_size) return 0;
-    e->next = off + size;
+static uint64_t gpu_take(Engine* e, uint64_t* cursor, uint64_t size) {
+    uint64_t off;
+    if (context_bump(cursor, e->mem_size, size, &off)) return 0;
     return (uint64_t)(uintptr_t)(e->mem + off);
+}
+
+static uint64_t gpu_alloc(Engine* e, uint64_t size) {
+    return gpu_take(e, &e->next, size);
+}
+
+static int asr_legacy_direct(const Engine* e, uint64_t cursor, uint64_t weights) {
+    uint64_t aligned;
+    if (context_bump(&cursor, e->mem_size, 0, &aligned)) return 0;
+    uint64_t room = e->mem_size - aligned;
+    return weights <= room && ASR_FIXED_BUDGET + ASR_MAX_FRAMES * ASR_FRAME_BYTES <= room - weights;
 }
 
 int eng_margin_mb = 64;
@@ -160,11 +188,16 @@ static int reserve_garlic(Engine* e) {
     return -1;
 }
 
-static const GpuKernel* kernel(Engine* e, const char* name) {
+static const GpuKernel* find_kernel(const Engine* e, const char* name) {
     for (int i = 0; i < e->nk; i++)
         if (!strcmp(e->k[i].name, name)) return &e->k[i];
-    fail(e, "kernel %s missing from kernels.bin", name);
     return NULL;
+}
+
+static const GpuKernel* kernel(Engine* e, const char* name) {
+    const GpuKernel* k = find_kernel(e, name);
+    if (!k) fail(e, "kernel %s missing from kernels.bin", name);
+    return k;
 }
 
 static int load_kernels(Engine* e, const char* dir) {
@@ -172,19 +205,31 @@ static int load_kernels(Engine* e, const char* dir) {
     size_t size;
     snprintf(path, sizeof(path), "%s/kernels.bin", dir);
     uint8_t* d = read_file(path, &size);
-    if (!d || memcmp(d, "PKRN", 4)) {
+    if (!d || size < 12 || memcmp(d, "PKRN", 4)) {
+        free(d);
         fail(e, "cannot read %s", path);
         return -1;
     }
     uint32_t n, text_size;
     memcpy(&n, d + 4, 4);
     memcpy(&text_size, d + 8, 4);
+    if (!n || n > sizeof(e->k) / sizeof(e->k[0]) || n > (size - 12) / 52 ||
+        !text_size || text_size != size - 12 - (size_t)n * 52) {
+        free(d);
+        fail(e, "invalid kernels.bin directory or text size");
+        return -1;
+    }
     uint64_t text = gpu_alloc(e, text_size);
+    if (!text) {
+        free(d);
+        fail(e, "kernels.bin does not fit in the reserved arena");
+        return -1;
+    }
     memcpy((void*)(uintptr_t)text, d + 12 + n * 52, text_size);
     e->nk = 0;
-    for (uint32_t i = 0; i < n && i < sizeof(e->k) / sizeof(e->k[0]); i++) {
+    for (uint32_t i = 0; i < n; i++) {
         const uint8_t* r = d + 12 + i * 52;
-        GpuKernel* k = &e->k[e->nk++];
+        GpuKernel* k = &e->k[e->nk];
         memcpy(k->name, r, 32);
         k->name[31] = 0;
         uint32_t entry;
@@ -193,7 +238,14 @@ static int load_kernels(Engine* e, const char* dir) {
         memcpy(&k->rsrc2, r + 40, 4);
         memcpy(&k->user_sgprs, r + 44, 4);
         memcpy(&k->kernarg_sgpr, r + 48, 4);
+        if (!k->name[0] || !memchr(r, 0, 32) || find_kernel(e, k->name) ||
+            entry >= text_size || entry % 256 || k->user_sgprs > 6) {
+            free(d);
+            fail(e, "invalid kernels.bin record %u", i);
+            return -1;
+        }
         k->addr = text + entry;
+        e->nk++;
     }
     free(d);
     int q4i = e->t[0].fmt == 3 || e->t[0].fmt == 4;   // the embedding's format tells the layout of the file
@@ -240,21 +292,35 @@ static int load_kernels(Engine* e, const char* dir) {
         if (!e->k_sig || !e->k_conv || !e->k_delta) return -1;
     }
     if (e->qwen35) {   // TurboQuant cache (shaders/attn_tq.h) when kernels.bin has it; /data/garlic_tq.txt = 0: off
-        for (int i = 0; i < e->nk; i++) {
-            if (!strcmp(e->k[i].name, "qk_rope_cache_tq")) e->k_qk_tq = &e->k[i];
-            if (!strcmp(e->k[i].name, "attn_part_tq")) e->k_attn_tq = &e->k[i];
-            if (!strcmp(e->k[i].name, "attn_combine_tq")) e->k_comb_tq = &e->k[i];
+        const GpuKernel* qk = find_kernel(e, "qk_rope_cache_tq");
+        const GpuKernel* part = find_kernel(e, "attn_part_tq");
+        const GpuKernel* comb = find_kernel(e, "attn_combine_tq");
+        const GpuKernel* qk3 = find_kernel(e, "qk_rope_cache_tq_v3");
+        const GpuKernel* part3 = find_kernel(e, "attn_part_tq_v3");
+        const GpuKernel* comb3 = find_kernel(e, "attn_combine_tq_v3");
+        unsigned legacy = (qk != NULL) | ((part != NULL) << 1) | ((comb != NULL) << 2);
+        unsigned banked = (qk3 != NULL) | ((part3 != NULL) << 1) | ((comb3 != NULL) << 2);
+        if (find_kernel(e, "qk_rope_cache_tq_v2") || find_kernel(e, "attn_part_tq_v2") ||
+            find_kernel(e, "attn_combine_tq_v2") || !context_kernel_abi(e->cpu_embed, legacy, banked)) {
+            fail(e, e->cpu_embed ? "9B kernel ABI mismatch: expected the banked TurboQuant v3 bundle"
+                                 : "legacy model cannot use the 9B kernel bundle");
+            return -1;
+        }
+        if (e->cpu_embed) {
+            e->tq_banked = 1;
+            e->k_qk_tq = qk3, e->k_attn_tq = part3, e->k_comb_tq = comb3;
+        } else {
+            e->k_qk_tq = qk, e->k_attn_tq = part, e->k_comb_tq = comb;
+            // a legacy kernels.bin built with the batched prompt (mm_q4i_rows) has the attn_tq.h that takes the split
+            // argument: the cache can hold 16K (positions 8192.. in kv_hi)
+            e->tq16 = find_kernel(e, "mm_q4i_rows") != NULL;
         }
         size_t fs;
         char* off = (char*)read_file("/data/garlic_tq.txt", &fs);
         e->tq = e->k_qk_tq && e->k_attn_tq && e->k_comb_tq && !(off && fs && off[0] == '0');
         free(off);
-        // a kernels.bin built with the batched prompt (mm_q4i_rows) has the attn_tq.h that takes the split
-        // argument: the cache can hold 16K (positions 8192.. in kv_hi)
-        for (int i = 0; i < e->nk; i++)
-            if (!strcmp(e->k[i].name, "mm_q4i_rows")) e->tq16 = 1;
     }
-    // the prompt in batches (shaders/prefill.h); the same kernels.bin has the TurboQuant kernels for 16K (split).
+    // the prompt in batches (shaders/prefill.h); the same kernels.bin has the TurboQuant kernels for the model.
     // The embedding rows come from the disk (cpu_embed, the 9B) or from the GPU (4B).
     static const char* pf_names[7] = {"mm_q4i_rows", "mm_q3i_rows", "rmsnorm_rows", "silu_mul_rows",
                                       "mul_sigmoid_rows", "conv_silu_rows", "delta_rows"};
@@ -280,7 +346,8 @@ static int load_index(Engine* e, const char* dir) {
     size_t size;
     snprintf(path, sizeof(path), "%s/model.idx", dir);
     uint8_t* d = read_file(path, &size);
-    if (!d || (memcmp(d, "PMDL", 4) && memcmp(d, "PMQ5", 4))) {
+    if (!d || size < 192 || (memcmp(d, "PMDL", 4) && memcmp(d, "PMQ5", 4))) {
+        free(d);
         fail(e, "cannot read %s", path);
         return -1;
     }
@@ -299,6 +366,7 @@ static int load_index(Engine* e, const char* dir) {
     memcpy(&e->n_tensors, d + 188, 4);
     uint32_t rec0 = 192, vocab_map = 0;
     if (e->qwen35) {   // "<8I" after the header: n_kh, n_vh, dk, dv, rope_dim, full_mask, im_start, 0
+        if (size < 224) goto bad_index;
         uint32_t x[8];
         memcpy(x, d + 192, 32);
         e->n_kh = x[0], e->n_vh = x[1], e->dk = x[2], e->dv = x[3], e->rope_dim = x[4], e->full_mask = x[5];
@@ -313,12 +381,21 @@ static int load_index(Engine* e, const char* dir) {
         e->im_start = 151644;
     }
     e->im_end = e->eos;
+    if (!e->n_layers || e->n_layers > 32 || !e->hidden || e->hidden > 65536 || !e->inter || e->inter > 65536 ||
+        !e->n_heads || e->n_heads > 64 || !e->n_kv || e->n_kv > e->n_heads || !e->rope_dim ||
+        e->rope_dim > e->head_dim || e->rope_dim % 2 || e->n_kh > 64 || e->n_vh > 64 || e->dk > 256 || e->dv > 256 ||
+        !e->weights_size || e->n_tensors > (size - rec0) / 36)
+        goto bad_index;
     e->layer_base = calloc(e->n_layers, sizeof(uint32_t));
-    for (uint32_t i = 0, b = 2; i < e->n_layers; i++) {   // full attention 8 tensors per layer, DeltaNet 10
+    if (!e->layer_base) goto bad_index;
+    uint32_t b = 2;
+    for (uint32_t i = 0; i < e->n_layers; i++) {   // full attention 8 tensors per layer, DeltaNet 10
         e->layer_base[i] = b;
         b += (e->full_mask >> i & 1) ? 8 : 10;
     }
+    if (e->n_tensors < b + (uint32_t)e->has_head + vocab_map) goto bad_index;
     e->t = calloc(e->n_tensors, sizeof(Tensor));
+    if (!e->t) goto bad_index;
     for (uint32_t i = 0; i < e->n_tensors; i++) {
         const uint8_t* r = d + rec0 + i * 36;   // "<QQIIQI" records (pc/export_chat.py)
         memcpy(&e->t[i].off, r, 8);
@@ -327,6 +404,7 @@ static int load_index(Engine* e, const char* dir) {
         memcpy(&e->t[i].cols, r + 20, 4);
         memcpy(&e->t[i].scales, r + 24, 8);
         memcpy(&e->t[i].fmt, r + 32, 4);
+        if (e->t[i].rows > (1u << 24) || e->t[i].cols > 65536) goto bad_index;
         if (e->t[i].fmt == 6 || e->t[i].fmt == 8) e->swar = 1;   // q4s / q3s matrices: SWAR products (spec.h)
     }
     free(d);
@@ -336,6 +414,14 @@ static int load_index(Engine* e, const char* dir) {
         return -1;
     }
     return 0;
+bad_index:
+    free(e->layer_base);
+    free(e->t);
+    e->layer_base = NULL;
+    e->t = NULL;
+    free(d);
+    fail(e, "invalid model index dimensions or tensor table");
+    return -1;
 }
 
 // TurboQuant 4-bit KV cache (shaders/attn_tq.h): the 16 Lloyd-Max levels for the coordinates of a rotated head of
@@ -348,102 +434,51 @@ static int load_index(Engine* e, const char* dir) {
     0x3e83c781u, 0x3f054a70u, 0x3f4bf7e8u, 0x3f8c2ae2u, 0x3fb722a6u, 0x3feaaee6u, 0x401886ceu, 0x00000000u, \
     0x76452f77u, 0x1d5aee0du, 0xda3d646du, 0x05d4b13du, 0x9642207cu, 0x5d203182u, 0x0d2a2a6du, 0xb4a5b633u
 
-int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
-    memset(e, 0, sizeof(*e));
-    e->tsc_freq = sceKernelGetTscFrequency();
-    e->neo = sceKernelIsNeoMode() == 1;
-    e->pf_rows = e->neo ? 64 : PF_ROWS;
-    if (load_index(e, dir)) return -1;
-    if (reserve_garlic(e)) {
-        fail(e, "could not reserve GPU memory");
-        return -1;
-    }
-    char line[200];
-    snprintf(line, sizeof(line), "[ps4ai] %u MiB of GPU memory at %p; model %u layers, hidden %u, vocab %u\n",
-             (unsigned)(e->mem_size >> 20), e->mem, e->n_layers, e->hidden, e->vocab);
-    sceKernelDebugOutText(0, line);
-
-    e->dcb = (uint32_t*)(uintptr_t)gpu_alloc(e, DCB_BYTES);
-    e->dcb_cap = DCB_BYTES / 4;
-    e->kargs = (uint8_t*)(uintptr_t)gpu_alloc(e, KARGS_BYTES);
-    e->kargs_cap = KARGS_BYTES;
-    e->label = (volatile uint32_t*)(uintptr_t)gpu_alloc(e, 256);
-    e->stamps = (volatile uint64_t*)(uintptr_t)gpu_alloc(e, 256);
-    if (load_kernels(e, dir)) return -1;
-
-    uint32_t* init = (uint32_t*)(uintptr_t)gpu_alloc(e, 1024);
-    sceGnmDrawInitDefaultHardwareState350(init, 256);
-    memcpy(e->init_state, init, sizeof(e->init_state));
-    if (gpu_selftest(e)) return -1;   // before reading gigabytes of weights: does this console's GPU do the right thing?
-
-    if (e->tq && (e->head_dim != 256 || e->max_seq != 8192)) e->tq = 0;   // the kernels' shape (qwen35.cl MAX_SEQ)
-    // TurboQuant with a kernels.bin whose attn_tq.h takes the split argument: 16K of context, positions 8192.. in
-    // kv_hi (while it is not lent to S3Gen)
-    if (e->tq && e->tq16) e->max_seq = 2 * 8192;
-    // RoPE table: [max_seq][rope_dim] = cos of the first half, then sin (RoPE on the first rope_dim dims of a head)
-    uint32_t half = e->rope_dim / 2;
+// Lay out the model without touching GPU storage. Startup can replay this from the same cursor for either capacity.
+static int model_layout(Engine* e) {
     e->rope = gpu_alloc(e, (uint64_t)e->max_seq * e->rope_dim * 4);
-    float* rope = (float*)(uintptr_t)e->rope;
-    for (uint32_t p = 0; p < e->max_seq; p++)
-        for (uint32_t i = 0; i < half; i++) {
-            double ang = p * pow((double)e->rope_theta, -2.0 * i / e->rope_dim);
-            rope[(uint64_t)p * e->rope_dim + i] = (float)cos(ang);
-            rope[(uint64_t)p * e->rope_dim + half + i] = (float)sin(ang);
-        }
-
-    if (e->head_dim != (e->qwen35 ? 256u : 128u) || e->n_heads / e->n_kv > 4 || e->max_seq % ATT_BLOCK) {
-        fail(e, "model shape not supported by the kernels (max_seq %u, head_dim %u)", e->max_seq, e->head_dim);
-        return -1;
-    }
-    // per layer: fp16 KV cache, k transposed [n_kv][head_dim][max_seq], v [max_seq][n_kv][head_dim] (shaders/attn.h);
-    // or, for a Gated DeltaNet layer, the conv state [conv_n][3] and the delta-rule state [n_vh][dk][dv] (fp32)
     e->layer_cache = (uint64_t)e->max_seq * e->n_kv * e->head_dim * 2;
-    e->conv_n = 2ull * e->n_kh * e->dk + (uint64_t)e->n_vh * e->dv;
-    e->state_bytes = (uint64_t)e->n_vh * e->dk * e->dv * 4;
-    e->kc = calloc(e->n_layers, sizeof(uint64_t));
-    e->vc = calloc(e->n_layers, sizeof(uint64_t));
     e->ctx_limit = e->max_seq;
     e->lend_ctx = e->max_seq / 2;
+    e->tq_split = 0;
+    memset(e->tq_tail_k, 0, sizeof(e->tq_tail_k));
+    e->kv_hi = e->kv_split = 0;
+    if (!e->rope) return -1;
     if (e->qwen35 && e->tq) {
         // TurboQuant (shaders/attn_tq.h), per full layer and block of 8192 positions: k = 4-bit words
         // [n_kv][head_dim / 8][8192] + scales [n_kv][8192]; v = 4-bit codes [8192][n_kv][head_dim / 2 bytes] +
-        // scales [8192][n_kv]. Positions 0..8191 of all the layers in one block (66 MiB). kv_hi is a block of its own,
-        // the size of the second halves without TurboQuant (S3Gen's weights in voice mode). With 16K (max_seq 16384)
-        // positions 8192.. of each layer are in kv_hi at the same offset (tq_split bytes from the first block):
-        // lending it shortens the context to 8192 (lend_ctx); with 8K, lending it leaves the context whole.
-        static const uint32_t tab[40] = {TQ_TABLE};
-        uint64_t kb = (uint64_t)e->n_kv * 8192 * (e->head_dim / 2 + 4), n_full = 0;
+        // scales [8192][n_kv]. Positions 0..8191 of all the layers are in the first block (66 MiB for the 9B).
+        // The second bank uses the same layer offsets; the third can be shorter.
+        uint64_t kb = tq_vector_bank_bytes(e->n_kv, e->head_dim, TQ_BANK_TOKENS), n_full = 0;
+        uint64_t tail_kb = tq_vector_bank_bytes(e->n_kv, e->head_dim, context_tail_tokens(e->max_seq));
         for (uint32_t i = 0; i < e->n_layers; i++) n_full += e->full_mask >> i & 1;
-        uint64_t all = gpu_alloc(e, n_full * 2 * kb);
+        uint64_t bank = n_full * 2 * kb;
+        uint64_t all = gpu_alloc(e, bank);
+        // Keep at least the legacy speech loan, even when the upper KV banks take less space.
         e->kv_split = n_full * (4096ull * e->n_kv * e->head_dim * 2 + 4096ull * e->n_kv * (e->head_dim + 4));
+        uint64_t high = e->max_seq >= TEXT_CONTEXT_16K ? bank + n_full * 2 * tail_kb : 0;
+        if (high > e->kv_split) e->kv_split = high;
         e->kv_hi = e->kv_split ? gpu_alloc(e, e->kv_split) : 0;
+        if (!all || (e->kv_split && !e->kv_hi)) return -1;
         e->lend_ctx = e->max_seq;
-        if (e->max_seq > 8192) {
-            if (all && e->kv_hi && e->kv_split >= n_full * 2 * kb) {
-                e->tq_split = e->kv_hi - all;
-                e->lend_ctx = 8192;
-            } else {
-                e->max_seq = 8192;   // (cannot happen: the block is 96.5 MiB, the second 8K takes 66)
-            }
+        if (high) {
+            if (e->kv_hi - all != bank) return -1;
+            e->tq_split = bank;
+            e->lend_ctx = TQ_BANK_TOKENS;
         }
-        e->ctx_limit = e->max_seq;
         e->tq_tab = gpu_alloc(e, 256);
-        if (e->tq_tab) memcpy((void*)(uintptr_t)e->tq_tab, tab, sizeof(tab));
-        for (uint32_t i = 0, j = 0; all && e->tq_tab && i < e->n_layers; i++) {
+        if (!e->tq_tab) return -1;
+        for (uint32_t i = 0, j = 0; i < e->n_layers; i++) {
             if (e->full_mask >> i & 1) {
                 e->kc[i] = all + j * 2 * kb;
                 e->vc[i] = e->kc[i] + kb;
+                if (tail_kb) e->tq_tail_k[i] = e->kv_hi + bank + j * 2 * tail_kb;
                 j++;
             } else {
                 e->kc[i] = gpu_alloc(e, e->conv_n * 12);
                 e->vc[i] = gpu_alloc(e, e->state_bytes);
             }
         }
-        char line[160];
-        snprintf(line, sizeof(line), "[ps4ai] TurboQuant KV cache: %u MiB for 8192 positions (+%u MiB lendable; "
-                 "context %u, %u while lent)\n", (unsigned)(n_full * 2 * kb >> 20), (unsigned)(e->kv_split >> 20),
-                 e->max_seq, e->lend_ctx);
-        sceKernelDebugOutText(0, line);
     } else if (e->qwen35) {
         // values in int8 + a float scale per (position, kv head) (V_INT8 in shaders/qwen35.cl); each full layer's
         // k and v in two halves of max_seq / 2 positions (ATTN_SPLIT): the first halves of all the layers in one
@@ -454,7 +489,8 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         uint64_t lo = gpu_alloc(e, e->kv_split);
         e->kv_hi = gpu_alloc(e, e->kv_split);
         if (lo && e->kv_hi && e->kv_hi != lo + e->kv_split) e->kv_hi = 0;   // (gpu_alloc rounds to 256 bytes)
-        for (uint32_t i = 0, j = 0; lo && e->kv_hi && i < e->n_layers; i++) {
+        if (!lo || !e->kv_hi) return -1;
+        for (uint32_t i = 0, j = 0; i < e->n_layers; i++) {
             if (e->full_mask >> i & 1) {
                 e->kc[i] = lo + j * (khalf + vhalf);
                 e->vc[i] = e->kc[i] + khalf;
@@ -465,6 +501,8 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
             }
         }
     } else {
+        // per layer: fp16 KV cache, k transposed [n_kv][head_dim][max_seq], v [max_seq][n_kv][head_dim] (shaders/attn.h);
+        // or, for a Gated DeltaNet layer, the conv state [conv_n][3] and the delta-rule state [n_vh][dk][dv] (fp32)
         for (uint32_t i = 0; i < e->n_layers; i++) {
             int full = e->full_mask >> i & 1;
             e->kc[i] = gpu_alloc(e, full ? e->layer_cache : e->conv_n * 12);
@@ -472,18 +510,16 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         }
     }
     for (uint32_t i = 0; i < e->n_layers; i++)
-        if (!e->kc[i] || !e->vc[i]) {
-            fail(e, "caches do not fit in %u MiB", (unsigned)(e->mem_size >> 20));
-            return -1;
-        }
+        if (!e->kc[i] || !e->vc[i]) return -1;
     e->x = gpu_alloc(e, e->hidden * 4);
     e->xn = gpu_alloc(e, e->hidden * 4);
     e->attn = gpu_alloc(e, (uint64_t)(e->n_heads * e->head_dim > e->n_vh * e->dv ? e->n_heads * e->head_dim
                                                                                   : e->n_vh * e->dv) * 4);
-    // (the TurboQuant kernels of a kernels.bin with the batched prompt always lay it out for 16K, 256 blocks)
+    // (the TurboQuant kernels of a legacy kernels.bin with the batched prompt always lay it out for 16K, 256 blocks)
     uint32_t part_seq = e->max_seq;
-    if (e->tq16 && part_seq < 16384) part_seq = 16384;
-    e->attn_part = gpu_alloc(e, (uint64_t)e->n_heads * (part_seq / ATT_BLOCK) * (e->head_dim + 2) * 4);
+    if (e->tq16 && part_seq < TEXT_CONTEXT_16K) part_seq = TEXT_CONTEXT_16K;
+    e->tq_part_stride = part_seq / ATT_BLOCK;
+    e->attn_part = gpu_alloc(e, (uint64_t)e->n_heads * e->tq_part_stride * (e->head_dim + 2) * 4);
     e->hmlp = gpu_alloc(e, e->inter * 4);
     e->bsum = gpu_alloc(e, (uint64_t)(e->inter > e->hidden ? e->inter : e->hidden) / 32 * 4 + 4096);
     uint32_t stage_rows = STEPS_PER_SUBMIT;
@@ -497,6 +533,9 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
     e->gu = gpu_alloc(e, 2 * e->inter * 4);
     e->down = gpu_alloc(e, e->hidden * 4);
     e->logits = gpu_alloc(e, (uint64_t)(e->head_idx ? e->t[e->head_idx].rows : e->vocab) * 4);
+    if (!e->x || !e->xn || !e->attn || !e->attn_part || !e->hmlp || !e->bsum || !e->staging || !e->qkv ||
+        !e->lin || !e->o || !e->gu || !e->down || !e->logits)
+        return -1;
     if (e->swar) {   // int8 activations for up to e->pf_rows rows of the widest input, and the split-K partial sums
         uint32_t mc = 0, mr = 0;
         for (uint32_t i = 0; i < e->n_tensors; i++)
@@ -509,9 +548,11 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         e->init8 = gpu_alloc(e, (uint64_t)e->pf_rows * mc / 32 * 4);
         e->yp_rows = mr;
         e->yp = gpu_alloc(e, 16ull * mr * 4);
+        if (!e->x8 || !e->dx8 || !e->init8 || !e->yp) return -1;
     }
     e->last = gpu_alloc(e, 256);
     e->history = gpu_alloc(e, 4096 * 4);
+    if (!e->last || !e->history) return -1;
     // the batched prompt: q4i / q3i matrices (rows in tiles of 64), and e->pf_rows rows of each buffer
     uint64_t pf_wa = 0, pf_wh = 0;
     for (uint32_t i = 0; e->pf && i < e->n_layers; i++) {
@@ -532,12 +573,150 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         e->pf_xn = gpu_alloc(e, (uint64_t)e->pf_rows * e->hidden * 4);
         e->pf_a = gpu_alloc(e, e->pf_rows * pf_wa * 4);
         e->pf_h = gpu_alloc(e, e->pf_rows * pf_wh * 4);
-        if (!e->pf_h) e->pf = 0;
+        if (!e->pf_x || !e->pf_xn || !e->pf_a || !e->pf_h) return -1;
     }
     e->model = gpu_alloc(e, e->weights_size);
-    if (!e->model) {
-        fail(e, "model does not fit in %u MiB", (unsigned)(e->mem_size >> 20));
-        return -1;
+    return e->model ? 0 : -1;
+}
+
+static int weights_available(const char* path, uint64_t bytes) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    off_t size = lseek(fd, 0, SEEK_END);
+    close(fd);
+    return size >= 0 && (uint64_t)size >= bytes;
+}
+
+static uint64_t boot_weight_size(const char* dir, const char* name, const char* magic, size_t header,
+                                 size_t stride, size_t tail, int t3) {
+    char file[256], path[129];
+    size_t size;
+    snprintf(file, sizeof(file), "%s/%s.idx", dir, name);
+    uint8_t* d = read_file(file, &size);
+    uint64_t weights = 0, gpu = 0;
+    if (d && size >= header + tail && !memcmp(d, magic, 4)) {
+        uint32_t count;
+        memcpy(&count, d + 4, 4);
+        if (count && count <= (size - header - tail) / stride) {
+            memcpy(path, d + 8, 128);
+            path[128] = 0;
+            weights_find(path);
+            memcpy(&weights, d + 136, 8);
+            if (t3) memcpy(&gpu, d + 144, 8);
+            else gpu = weights;
+            if (!gpu || gpu > weights || !weights_available(path, weights)) gpu = 0;
+        }
+    }
+    free(d);
+    return gpu;
+}
+
+static uint64_t context_ceiling(uint64_t reserved) {
+    const char* path = "/data/garlic_context_cap_mb.txt";
+    FILE* f = fopen(path, "r");
+    if (!f) {
+        if (errno != ENOENT) say("context: cannot read %s", path);
+        return reserved;
+    }
+    char buf[64], *end;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    int valid = !ferror(f) && fgetc(f) == EOF && n && !memchr(buf, 0, n);
+    fclose(f);
+    buf[n] = 0;
+    char* start = buf;
+    while (isspace((unsigned char)*start)) start++;
+    errno = 0;
+    unsigned long long mb = strtoull(start, &end, 10);
+    while (isspace((unsigned char)*end)) end++;
+    if (!valid || !isdigit((unsigned char)*start) || *end || errno || !mb || mb > (UINT64_MAX >> 20)) {
+        say("context: invalid %s (expected a positive integer in MiB)", path);
+        return reserved;
+    }
+    uint64_t cap = (uint64_t)mb << 20;
+    say("context: diagnostic ceiling %llu MiB (extended context eligibility only)", mb);
+    return cap < reserved ? cap : reserved;
+}
+
+static const char* choose_context(Engine* e, const char* dir, uint64_t legacy_end, uint64_t cap, int asr_model) {
+    if (!e->pf) return "extended context fallback: batched model layout unavailable";
+    uint64_t t3 = boot_weight_size(dir, "t3", "PT3I", 152, 64, 128, 1);
+    uint64_t asr = asr_model == ASR_NEMOTRON ? boot_weight_size(dir, "asr_nm", "NASR", 144, 64, 0, 0) : 0;
+    if (!asr) {
+        asr_model = ASR_PARAKEET;
+        asr = boot_weight_size(dir, "asr", "PASR", 144, 64, 0, 0);
+    }
+    uint64_t s3 = boot_weight_size(dir, "s3g", "PS3G", 144, 76, 0, 0);
+    if (!t3 || !asr || !s3 || s3 > e->kv_split) return "extended context fallback: speech assets unavailable";
+#ifdef GARLIC_SPEC
+    if (!spec_context_fits(e, dir, t3)) return "extended context fallback: MTP cannot fit in T3's loan";
+#endif
+    uint64_t legacy = legacy_end, extended = e->next;
+    if (t3_layout(e, NULL, t3, &legacy) || t3_layout(e, NULL, t3, &extended))
+        return "extended context fallback: T3 memory";
+    uint64_t direct_weights = asr_legacy_direct(e, legacy, asr) ? asr : 0;
+    Asr projected = {0};
+    if ((direct_weights && !asr_legacy_direct(e, extended, asr)) ||
+        asr_layout(e, &projected, asr_model, direct_weights, ASR_MAX_FRAMES, &extended))
+        return "extended context fallback: reserved arena cannot preserve dictation";
+    const char* budget = context_budget_reason(extended, e->mem_size, cap);
+    if (budget) return budget;
+    uint64_t workspace = projected.ws_end - projected.ws_begin, state = engine_state_size(e);
+#ifdef GARLIC_SPEC
+    state += (uint64_t)e->hidden * 4;   // MTP carry joins the thinking-state snapshot
+#endif
+    if (workspace < t3_pf_bytes() || workspace < state) return "extended context fallback: shared speech workspace too small";
+    if (!direct_weights) {
+        void* fm = NULL;
+        if (asr > UINT64_MAX - 0x3FFF) return "extended context fallback: invalid ASR weight size";
+        uint64_t len = (asr + 0x3FFF) & ~0x3FFFull;
+        int r = sceKernelMapFlexibleMemory(&fm, len, 0x33, 0);
+        if (r != 0 || !fm) {
+            say("context: ASR flexible reservation failed: 0x%08x", (unsigned)r);
+            return "extended context fallback: flexible ASR memory unavailable";
+        }
+        e->asr_boot_model = (uint64_t)(uintptr_t)fm;
+        e->asr_boot_flex_len = len;
+        e->asr_boot_kind = asr_model;
+    }
+    return NULL;
+}
+
+static int reserve_context_layout(Engine* e, const char* dir, uint64_t cap, int asr_model) {
+    uint64_t mark = e->next;
+    e->context_cap = cap;
+    if (e->tq && (e->tq16 || e->tq_banked)) e->max_seq = TEXT_CONTEXT_16K;
+    if (model_layout(e)) return -1;
+    e->context_reason = e->cpu_embed ? "extended context not applicable: TurboQuant disabled"
+                                     : "extended context not applicable: legacy model";
+    if (!e->tq || !e->tq_banked) return 0;
+
+    uint64_t legacy_end = e->next;
+    e->next = mark;
+    e->max_seq = e->neo ? TEXT_CONTEXT_24K : TEXT_CONTEXT_20K;
+    e->context_reason = model_layout(e) ? "extended context fallback: model layout exceeds the reserved arena"
+                                       : choose_context(e, dir, legacy_end, cap, asr_model);
+    if (e->context_reason) {
+        e->next = mark;
+        e->max_seq = TEXT_CONTEXT_16K;
+        return model_layout(e);
+    }
+    e->context_reason = "extended context fits the reserved arena";
+    return 0;
+}
+
+static int load_model_data(Engine* e, ProgressFn progress, void* user) {
+    // RoPE table: [max_seq][rope_dim] = cos of the first half, then sin (RoPE on the first rope_dim dims of a head)
+    uint32_t half = e->rope_dim / 2;
+    float* rope = (float*)(uintptr_t)e->rope;
+    for (uint32_t p = 0; p < e->max_seq; p++)
+        for (uint32_t i = 0; i < half; i++) {
+            double ang = p * pow((double)e->rope_theta, -2.0 * i / e->rope_dim);
+            rope[(uint64_t)p * e->rope_dim + i] = (float)cos(ang);
+            rope[(uint64_t)p * e->rope_dim + half + i] = (float)sin(ang);
+        }
+    if (e->tq) {
+        static const uint32_t tab[40] = {TQ_TABLE};
+        memcpy((void*)(uintptr_t)e->tq_tab, tab, sizeof(tab));
     }
 
     int f = open(e->weights_path, O_RDONLY);
@@ -559,6 +738,58 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
              (unsigned long long)e->weights_size);
         return -1;
     }
+    return 0;
+}
+
+int engine_init(Engine* e, const char* dir, int asr_model, ProgressFn progress, void* user) {
+    memset(e, 0, sizeof(*e));
+    e->t3.fd = -1;
+    e->tsc_freq = sceKernelGetTscFrequency();
+    e->neo = sceKernelIsNeoMode() == 1;
+    e->pf_rows = e->neo ? 64 : PF_ROWS;
+    if (load_index(e, dir)) return -1;
+    if (reserve_garlic(e)) {
+        fail(e, "could not reserve GPU memory");
+        return -1;
+    }
+    say("GPU arena: %u MiB; model %u layers, hidden %u, vocab %u", (unsigned)(e->mem_size >> 20),
+        e->n_layers, e->hidden, e->vocab);
+    e->dcb = (uint32_t*)(uintptr_t)gpu_alloc(e, DCB_BYTES);
+    e->dcb_cap = DCB_BYTES / 4;
+    e->kargs = (uint8_t*)(uintptr_t)gpu_alloc(e, KARGS_BYTES);
+    e->kargs_cap = KARGS_BYTES;
+    e->label = (volatile uint32_t*)(uintptr_t)gpu_alloc(e, 256);
+    e->stamps = (volatile uint64_t*)(uintptr_t)gpu_alloc(e, 256);
+    if (!e->dcb || !e->kargs || !e->label || !e->stamps) {
+        fail(e, "cannot reserve GPU command buffers");
+        return -1;
+    }
+    if (load_kernels(e, dir)) return -1;
+    uint32_t* init = (uint32_t*)(uintptr_t)gpu_alloc(e, 1024);
+    if (!init) {
+        fail(e, "cannot reserve initial GPU state");
+        return -1;
+    }
+    sceGnmDrawInitDefaultHardwareState350(init, 256);
+    memcpy(e->init_state, init, sizeof(e->init_state));
+    if (gpu_selftest(e)) return -1;   // before reading gigabytes of weights: does this console's GPU do the right thing?
+
+    if (e->head_dim != (e->qwen35 ? 256u : 128u) || !e->n_kv || !e->n_heads || e->n_heads % e->n_kv ||
+        e->n_heads / e->n_kv > 4 || e->max_seq != (e->qwen35 ? TQ_BANK_TOKENS : 2048)) {
+        fail(e, "model shape not supported by the kernels (max_seq %u, head_dim %u)", e->max_seq, e->head_dim);
+        return -1;
+    }
+    e->conv_n = 2ull * e->n_kh * e->dk + (uint64_t)e->n_vh * e->dv;
+    e->state_bytes = (uint64_t)e->n_vh * e->dk * e->dv * 4;
+    e->kc = calloc(e->n_layers, sizeof(uint64_t));
+    e->vc = calloc(e->n_layers, sizeof(uint64_t));
+    e->boot_layout_mark = e->next;
+    uint64_t cap = e->tq && e->tq_banked ? context_ceiling(e->mem_size) : e->mem_size;
+    if (!e->kc || !e->vc || reserve_context_layout(e, dir, cap, asr_model)) {
+        fail(e, "model layout does not fit in %u MiB", (unsigned)(e->mem_size >> 20));
+        return -1;
+    }
+    if (load_model_data(e, progress, user)) return -1;
     sceKernelDebugOutText(0, "[ps4ai] model loaded\n");
     if (e->head_idx && e->head_idx != e->n_tensors - 1) {   // the row -> token id table (trimmed lm_head)
         const Tensor* t = &e->t[e->n_tensors - 1];
@@ -583,8 +814,64 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         for (int i = 0; i < ROW_CACHE; i++) e->row_tag[i] = -1;
     }
     mm_tune(e);   // the batched prompt's product kernels, fastest per shape
+    if (e->gpu_pending) return -1;
     swar_tune(e);
+    if (e->gpu_pending) return -1;
     engine_reset(e);
+    return 0;
+}
+
+const char* engine_startup_issue(const Engine* e, int voice_ready, int mtp_ready) {
+    if (!context_tail_tokens(e->max_seq)) return NULL;
+    if (!e->t3.ready) return "extended context fallback: T3 startup failed";
+    if (!e->asr.ready || e->asr.max_frames != ASR_MAX_FRAMES)
+        return "extended context fallback: full dictation did not initialize";
+    const char* budget = context_budget_reason(e->next, e->mem_size, e->context_cap);
+    if (budget) return budget;
+    uint64_t workspace = e->asr.ws_end > e->asr.ws_begin ? e->asr.ws_end - e->asr.ws_begin : 0;
+    if (workspace < engine_state_size(e)) return "extended context fallback: thinking workspace unavailable";
+    if (!voice_ready || !e->s3.loaded || !e->t3.pf_scratch) return "extended context fallback: spoken reply startup failed";
+#ifdef GARLIC_SPEC
+    if (!mtp_ready) return "extended context fallback: MTP startup failed";
+#else
+    (void)mtp_ready;
+#endif
+    return NULL;
+}
+
+int engine_startup_fallback(Engine* e, const char* reason, ProgressFn progress, void* user) {
+    if (!context_tail_tokens(e->max_seq) || !e->boot_layout_mark || e->gpu_pending) {
+        fail(e, "cannot safely replay the 16K startup layout");
+        return -1;
+    }
+#ifdef GARLIC_SPEC
+    spec_unload(e);
+#endif
+    if (asr_discard(e)) return -1;
+    if (e->t3.fd >= 0) close(e->t3.fd);
+    free(e->t3.t);
+    free(e->t3.emb_cache);
+    free(e->t3.emb_tag);
+    free(e->t3.pos_rows);
+    free(e->t3.pre);
+    memset(&e->t3, 0, sizeof(e->t3));
+    e->t3.fd = -1;
+    for (int i = 0; i < e->s3.nvoice; i++) {
+        free(e->s3.voice[i].ptok);
+        free(e->s3.voice[i].pmel);
+    }
+    free(e->s3.t);
+    memset(&e->s3, 0, sizeof(e->s3));
+    e->next = e->boot_layout_mark;
+    e->max_seq = TEXT_CONTEXT_16K;
+    e->error[0] = 0;
+    if (model_layout(e)) {
+        fail(e, "could not restore the 16K model layout");
+        return -1;
+    }
+    if (load_model_data(e, progress, user)) return -1;
+    engine_reset(e);
+    e->context_reason = reason;
     return 0;
 }
 
@@ -616,13 +903,21 @@ static int fetch_row(Engine* e, uint32_t tok, float* dst) {
 }
 
 uint64_t engine_kv_lend(Engine* e, uint64_t* size) {
-    if (!e->kv_hi) return *size = 0, 0;
+    if (e->gpu_pending || !e->kv_hi) return *size = 0, 0;
     e->ctx_limit = e->lend_ctx;
     *size = e->kv_split;
     return e->kv_hi;
 }
 
-void engine_kv_return(Engine* e) { e->ctx_limit = e->max_seq; }
+void engine_kv_return(Engine* e) {
+    if (!e->gpu_pending) e->ctx_limit = e->max_seq;
+}
+
+static void engine_kv_will_write(Engine* e, uint32_t end) {
+    // Positions past lend_ctx are in kv_hi, so S3Gen's weights, if they were kept there after voice mode, are
+    // about to be overwritten (voice mode reads them again when it starts).
+    if (e->tq_split && end > e->lend_ctx) e->s3.loaded = 0;
+}
 
 void engine_reset(Engine* e) {
     for (uint32_t i = 0; i < e->n_layers; i++)
@@ -639,8 +934,9 @@ void engine_reset(Engine* e) {
 // ---- command buffer ----------------------------------------------------------------------------------------------
 
 static void put(Engine* e, uint32_t w) {
-    if (e->ndw < e->dcb_cap) e->dcb[e->ndw] = w;
-    e->ndw++;
+    if (e->gpu_pending) return;
+    if (e->ndw < e->dcb_cap) e->dcb[e->ndw++] = w;
+    else e->ndw = e->dcb_cap + 1;
 }
 
 static void pkt3(Engine* e, uint32_t op, int n, int compute) {
@@ -677,7 +973,15 @@ static void eop(Engine* e, uint32_t event, uint64_t addr, uint32_t data_sel, uin
 
 // Kernel arguments as the compiler lays out the C struct: 'p' pointer (8 bytes), 'u' uint, 'f' float.
 static uint64_t args_v(Engine* e, const char* spec, ...) {
+    if (e->gpu_pending) return 0;
     uint32_t off = (e->kargs_used + 63) & ~63u;
+    uint32_t size = 0;
+    for (const char* s = spec; *s; s++)
+        size = *s == 'p' ? ((size + 7) & ~7u) + 8 : size + 4;
+    if (off > e->kargs_cap || size > e->kargs_cap - off) {
+        e->kargs_used = e->kargs_cap + 1;
+        return 0;
+    }
     uint8_t* p = e->kargs + off;
     uint32_t pos = 0;
     va_list ap;
@@ -711,6 +1015,7 @@ static uint64_t args_v(Engine* e, const char* spec, ...) {
     (sizeof(char[sizeof(spec) - 1 == NARGS(__VA_ARGS__) ? 1 : -1]) ? args_v(e, spec, __VA_ARGS__) : 0)
 
 static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
+    if (!kargs) return;   // submit_go rejects the overflowing argument buffer
     uint32_t pgm[2] = {(uint32_t)(k->addr >> 8), (uint32_t)((k->addr >> 40) & 0xFF)};
     uint32_t rsrc[2] = {k->rsrc1, k->rsrc2};
     uint32_t nthr[3] = {threads, 1, 1};
@@ -727,6 +1032,30 @@ static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t gro
     pkt3(e, 0x46, 1, 0);   // EVENT_WRITE CS_PARTIAL_FLUSH: wait for the dispatch to finish...
     put(e, EV_CS_PARTIAL_FLUSH);
     acquire(e, COHER_TCL1_KCACHE);   // ...and drop stale L1 / scalar cache lines before the next one
+}
+
+static void tq_write(Engine* e, uint64_t q, uint64_t q_norm, uint64_t k_norm, uint64_t kc, uint64_t vc,
+                     uint32_t pos, uint64_t bank_stride, uint64_t tail_k) {
+    uint64_t write = e->tq_banked
+        ? args(e, "pppppppuuufppu", q, q_norm, k_norm, e->rope, kc, vc, e->tq_tab, pos, e->n_heads, e->n_kv,
+               (double)e->eps, bank_stride, tail_k, context_tail_tokens(e->max_seq))
+        : args(e, "pppppppuuufp", q, q_norm, k_norm, e->rope, kc, vc, e->tq_tab, pos, e->n_heads, e->n_kv,
+               (double)e->eps, bank_stride);
+    dispatch(e, e->k_qk_tq, write, e->n_heads + 2 * e->n_kv, 64);
+}
+
+static void tq_attend(Engine* e, uint64_t q, uint64_t kc, uint64_t vc, uint64_t out, uint32_t pos, double scale,
+                      uint64_t bank_stride, uint64_t tail_k) {
+    uint32_t blocks = pos / ATT_BLOCK + 1;
+    uint64_t part = e->tq_banked
+        ? args(e, "pppppuuufpupu", q, kc, vc, e->attn_part, e->tq_tab, pos, e->n_heads, e->n_kv,
+               scale, bank_stride, e->tq_part_stride, tail_k, context_tail_tokens(e->max_seq))
+        : args(e, "pppppuuufp", q, kc, vc, e->attn_part, e->tq_tab, pos, e->n_heads, e->n_kv, scale, bank_stride);
+    dispatch(e, e->k_attn_tq, part, blocks * e->n_kv, 256);
+    uint64_t combine = e->tq_banked
+        ? args(e, "pppuuu", e->attn_part, out, e->tq_tab, e->n_heads, blocks, e->tq_part_stride)
+        : args(e, "pppuu", e->attn_part, out, e->tq_tab, e->n_heads, blocks);
+    dispatch(e, e->k_comb_tq, combine, e->n_heads, 256);
 }
 
 static uint64_t W(Engine* e, uint32_t idx) { return (uint64_t)(uintptr_t)e->model + e->t[idx].off; }
@@ -842,17 +1171,8 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
         uint32_t blocks = pos / ATT_BLOCK + 1;
         double sc = 1.0 / sqrt((double)e->head_dim);
         if (e->tq) {   // TurboQuant cache: q rotated, k and v in 4 bits; the merge (always) rotates the output back
-            // (tq_split: where positions 8192.. are; an older kernels.bin ignores the last argument)
-            dispatch(e, e->k_qk_tq,
-                     args(e, "pppppppuuufp", e->qkv, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab, pos,
-                          e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
-                     e->n_heads + 2 * e->n_kv, 64);
-            dispatch(e, e->k_attn_tq,
-                     args(e, "pppppuuufp", e->qkv, kc, vc, e->attn_part, e->tq_tab, pos, e->n_heads, e->n_kv, sc,
-                          e->tq_split),
-                     blocks * e->n_kv, 256);
-            dispatch(e, e->k_comb_tq, args(e, "pppuu", e->attn_part, e->attn, e->tq_tab, e->n_heads, blocks),
-                     e->n_heads, 256);
+            tq_write(e, e->qkv, W(e, b + 2), W(e, b + 3), kc, vc, pos, e->tq_split, e->tq_tail_k[i]);
+            tq_attend(e, e->qkv, kc, vc, e->attn, pos, sc, e->tq_split, e->tq_tail_k[i]);
         } else {
             // (Qwen3.5: one more argument, where the second half of the cache is)
             dispatch(e, e->k_qk,
@@ -963,10 +1283,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
             for (uint32_t r = 0; r < n; r++) {
                 uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
                 if (e->tq)
-                    dispatch(e, e->k_qk_tq,
-                             args(e, "pppppppuuufp", q, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, e->tq_tab, pos0 + r,
-                                  e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
-                             G, 64);
+                    tq_write(e, q, W(e, b + 2), W(e, b + 3), kc, vc, pos0 + r, e->tq_split, e->tq_tail_k[i]);
                 else
                     dispatch(e, e->k_qk,
                              args(e, "ppppppuuufp", q, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, pos0 + r, e->n_heads,
@@ -977,12 +1294,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                 uint64_t q = e->pf_a + (uint64_t)r * ld * 4, out = e->pf_h + (uint64_t)r * nq * 4;
                 uint32_t pos = pos0 + r, blocks = pos / ATT_BLOCK + 1;
                 if (e->tq) {
-                    dispatch(e, e->k_attn_tq,
-                             args(e, "pppppuuufp", q, kc, vc, e->attn_part, e->tq_tab, pos, e->n_heads, e->n_kv, sc,
-                                  e->tq_split),
-                             blocks * e->n_kv, 256);
-                    dispatch(e, e->k_comb_tq, args(e, "pppuu", e->attn_part, out, e->tq_tab, e->n_heads, blocks),
-                             e->n_heads, 256);
+                    tq_attend(e, q, kc, vc, out, pos, sc, e->tq_split, e->tq_tail_k[i]);
                 } else {
                     dispatch(e, e->k_attn,
                              args(e, "pppppuuufp", q, kc, vc, e->attn_part, out, pos, e->n_heads, e->n_kv, sc,
@@ -1016,9 +1328,13 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
 // submit = submit_go (the command buffer to the GPU) + submit_wait (until its end-of-pipe label); between the two the
 // CPU may prepare the next submission's inputs (not the command buffer, which the GPU is reading).
 static int submit_go(Engine* e) {
+    if (e->gpu_pending) {
+        fail(e, "previous GPU submission did not finish");
+        return -1;
+    }
     eop(e, EV_CACHE_FLUSH_AND_INV_TS, (uint64_t)(uintptr_t)(e->stamps + 1), 3, 0);
     eop(e, EV_CACHE_FLUSH_AND_INV_TS | EOP_WB_INV_L1_L2, (uint64_t)(uintptr_t)e->label, 1, LABEL_DONE);
-    while (e->ndw % 8) put(e, 0x80000000);
+    for (uint32_t pad = (8 - e->ndw % 8) % 8; pad; pad--) put(e, 0x80000000);
     if (e->ndw > e->dcb_cap || e->kargs_used > e->kargs_cap) {
         fail(e, "command buffer overflow (%u dwords, %u argument bytes)", e->ndw, e->kargs_used);
         return -1;
@@ -1033,6 +1349,7 @@ static int submit_go(Engine* e) {
         return -1;
     }
     sceGnmSubmitDone();
+    e->gpu_pending = 1;
     e->submit_tsc = sceKernelReadTsc();
     return 0;
 }
@@ -1053,6 +1370,7 @@ static int submit_wait(Engine* e) {
     }
     __asm__ volatile("mfence" ::: "memory");
     __asm__ volatile("lfence" ::: "memory");
+    e->gpu_pending = 0;
     e->last_gpu_seconds = (double)(e->stamps[1] - e->stamps[0]) / 100.0e6;   // GPU timestamps tick at 100 MHz
     return 0;
 }
@@ -1187,15 +1505,14 @@ int engine_state_copy(Engine* e, uint64_t buf, int save) {
 }
 
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next) {
-    if (pos0 + n > (int)e->max_seq || pos0 + n > (int)e->ctx_limit) {
-        fail(e, "context full (%d tokens)", pos0 + n);
+    if (pos0 < 0 || n <= 0 || !context_span_fits((uint32_t)pos0, (uint32_t)n, e->max_seq) ||
+        !context_span_fits((uint32_t)pos0, (uint32_t)n, e->ctx_limit)) {
+        fail(e, "context span out of bounds (position %d, tokens %d, limit %u)", pos0, n, e->ctx_limit);
         return -1;
     }
     float inv_temp = temperature > 0.0f ? 1.0f / temperature : 0.0f;
     double gpu = 0.0;
-    // 16K: positions past lend_ctx are in kv_hi, so S3Gen's weights, if they were kept there after voice mode, are
-    // about to be overwritten (voice mode reads them again when it starts)
-    if (e->tq_split && pos0 + n > (int)e->lend_ctx && e->s3.loaded) e->s3.loaded = 0;
+    engine_kv_will_write(e, (uint32_t)pos0 + (uint32_t)n);
     int batched = e->pf && !e->pf_off && n >= 4;
 #ifdef GARLIC_SPEC
     if (spec_active(e)) batched = 1;   // (the MTP head needs the pairs of every position: engine_spec.inc)
@@ -1217,7 +1534,9 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
             prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, tokens + i0, (uint32_t)k, (uint32_t)(pos0 + i0),
                     i0 + k == n, inv_temp, seed);
 #ifdef GARLIC_SPEC
-            if (spec_active(e)) spec_prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, (uint32_t)k, (uint32_t)(pos0 + i0));
+            if (spec_active(e) &&
+                spec_prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, (uint32_t)k, (uint32_t)(pos0 + i0)))
+                return -1;
 #endif
             if (submit_go(e)) return -1;
             uint64_t next_stage = e->staging + (uint64_t)(c ^ 1) * e->pf_rows * rowb;
@@ -1324,6 +1643,7 @@ static void mm_tune(Engine* e) {
 // t: the shape (rows may be the first rows of a tensor: the draft's 32K rows of lm_head), w its weights. A shape too
 // tall for the test buffers (4 rows of output in pf_a: lm_head) is timed on its first rows.
 static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
+    if (e->gpu_pending) return;
     static const char* names[5] = {"w4", "w8", "w16", "s2", "s4"};
     Tensor t = *shape;
     for (int i = 0; i < e->swar_n; i++)
@@ -1429,7 +1749,42 @@ static void asr_free(Asr* a) {
     a->t = NULL, a->vocab = NULL, a->piece = NULL, a->mel = NULL;
 }
 
-int asr_init(Engine* e, const char* dir, int model, int prompt) {
+static int asr_layout(Engine* e, Asr* a, int model, uint64_t direct_weights, uint32_t frames, uint64_t* cursor) {
+    uint64_t p = *cursor, addr;
+    uint64_t t2 = 2ull * frames + 2;
+    int nm = model == ASR_NEMOTRON;
+#define TAKE(field, bytes) do { \
+    if (!(addr = gpu_take(e, &p, (bytes)))) return -1; \
+    if (a) a->field = addr; \
+} while (0)
+    if (direct_weights) TAKE(model, direct_weights);
+    TAKE(sub_a, t2 * 32 * 256 * 4);      // conv1+dw1 out, then dw2 out; then the encoder buffers
+    TAKE(sub_b, t2 * 32 * 256 * 4);      // pw1 out, then pw2 out
+    TAKE(mel_in, (8ull * frames + 16) * 128 * 4);
+    TAKE(pe, 2ull * frames * 1024 * 4);
+    if (a) {
+        a->ws_begin = a->sub_a, a->ws_end = a->pe + 2ull * frames * 1024 * 4;
+        // the same work memory, laid out for Nemotron: its subsampling maps have 33 frequency bins (Parakeet's 32),
+        // but it needs no positional rows (pe)
+        if (nm) {
+            uint64_t sub = (2ull * frames * 33 * 256 * 4 + 255) & ~255ull;
+            a->sub_b = a->ws_begin + sub;
+            a->mel_in = a->sub_b + sub;
+            a->pe = 0;
+            if (a->mel_in + (8ull * frames + 16) * 128 * 4 > a->ws_end) return -1;
+        }
+    }
+    TAKE(xh0, 1280 * 4); TAKE(xh1, 1280 * 4);
+    TAKE(c0, 640 * 4); TAKE(c1, 640 * 4);
+    TAKE(gates, 2560 * 4); TAKE(dec, 640 * 4); TAKE(jin, 640 * 4);
+    TAKE(logits, (nm ? 13120 : 8256) * 4); TAKE(res, 256); TAKE(dummy, 640 * 4);
+    if (nm) TAKE(pbias, 2048 * 4);
+#undef TAKE
+    *cursor = p;
+    return 0;
+}
+
+static int asr_init_assets(Engine* e, const char* dir, int model, int prompt) {
     Asr* a = &e->asr;
     memset(a, 0, sizeof(*a));
     int nm = model == ASR_NEMOTRON;
@@ -1442,16 +1797,24 @@ int asr_init(Engine* e, const char* dir, int model, int prompt) {
     size_t size;
     snprintf(path, sizeof(path), "%s/%s", dir, nm ? "asr_nm.idx" : "asr.idx");
     uint8_t* d = read_file(path, &size);
-    if (!d || memcmp(d, nm ? "NASR" : "PASR", 4)) {
+    if (!d || size < 144 || memcmp(d, nm ? "NASR" : "PASR", 4)) {
         free(d);
         return -1;
     }
     memcpy(&a->nt, d + 4, 4);
+    if (!a->nt || a->nt > (size - 144) / 64) {
+        free(d);
+        return -1;
+    }
     memcpy(a->path, d + 8, 128);
     a->path[128] = 0;
     weights_locate(a->path);
     memcpy(&a->size, d + 136, 8);
     a->t = calloc(a->nt, sizeof(AsrTensor));
+    if (!a->t || !a->size || a->size > UINT64_MAX - 0x3FFF) {
+        free(d);
+        return -1;
+    }
     for (uint32_t i = 0; i < a->nt; i++) {
         const uint8_t* r = d + 144 + i * 64;
         memcpy(a->t[i].name, r, 32);
@@ -1463,49 +1826,56 @@ int asr_init(Engine* e, const char* dir, int model, int prompt) {
         memcpy(&a->t[i].scales, r + 56, 8);
     }
     free(d);
-    // no memory is taken unless the whole weights file is there (else the caller may try the other model)
-    int wf = open(a->path, O_RDONLY);
-    off_t wlen = wf >= 0 ? lseek(wf, 0, SEEK_END) : -1;
-    if (wf >= 0) close(wf);
-    if (wlen < (off_t)a->size) {
+    // Check the whole weights file before loading it (else the caller may try the other model).
+    if (!weights_available(a->path, a->size)) {
         say("asr: %s missing or incomplete", a->path);
-        asr_free(a);
         return -1;
     }
     snprintf(path, sizeof(path), "%s/%s", dir, nm ? "asr_nm_vocab.bin" : "asr_vocab.bin");
     a->vocab = read_file(path, &size);
-    if (!a->vocab || memcmp(a->vocab, "PVOC", 4)) {
-        asr_free(a);
-        return -1;
-    }
+    if (!a->vocab || size < 8 || memcmp(a->vocab, "PVOC", 4)) return -1;
     memcpy(&a->n_pieces, a->vocab + 4, 4);
+    if (a->n_pieces != (nm ? a->n_vocab : a->blank) || a->n_pieces > (size - 8) / 2) return -1;
     a->piece = malloc(a->n_pieces * sizeof(uint32_t));
+    if (!a->piece) return -1;
     for (uint32_t i = 0, o = 8; i < a->n_pieces; i++) {
+        if (o > size || size - o < 2) return -1;
         a->piece[i] = o;
-        o += 2 + (a->vocab[o] | a->vocab[o + 1] << 8);
+        uint32_t n = a->vocab[o] | a->vocab[o + 1] << 8;
+        if (n > size - o - 2 || o > UINT32_MAX - n - 2) return -1;
+        o += 2 + n;
     }
 
     // memory: weights, then a scratch arena sized to what is left (143360 bytes per encoder frame)
-    uint64_t next0 = e->next;
     uint64_t in_gpu = a->size;
-    uint64_t room = e->mem_size - ((e->next + 255) & ~255ull);
-    if (room < a->size + (256 << 10) + 400 * 143360ull) {
+    if (e->asr_boot_model) {
+        if (e->asr_boot_flex_len != ((a->size + 0x3FFF) & ~0x3FFFull)) return -1;
+        a->model = e->asr_boot_model, a->flex_len = e->asr_boot_flex_len, in_gpu = 0;
+    } else if (!asr_legacy_direct(e, e->next, a->size)) {
         // no room in GPU memory (the 9B with T3): the weights in flexible (system) memory, where the GPU reads them
         // almost as fast; Python borrows that memory (asr_release)
         void* fm = NULL;
         uint64_t len = (a->size + 0x3FFF) & ~0x3FFFull;
         int r = sceKernelMapFlexibleMemory(&fm, len, 0x33, 0);
         say("asr: weights (%u MiB) in flexible memory -> 0x%08x", (unsigned)(len >> 20), (unsigned)r);
-        if (r == 0) a->model = (uint64_t)(uintptr_t)fm, in_gpu = 0, a->flex_len = len;
+        if (r == 0 && fm) a->model = (uint64_t)(uintptr_t)fm, in_gpu = 0, a->flex_len = len;
     }
-    uint64_t free_bytes = e->mem_size - ((e->next + 255) & ~255ull);
-    uint64_t small = 256 << 10;
-    if (free_bytes < in_gpu + small + 50 * 143360ull) goto fail;   // not even 4 s of audio
-    uint64_t mf = (free_bytes - in_gpu - small) / 143360ull;
-    a->max_frames = (uint32_t)(mf > 400 ? 400 : mf);
-    if (in_gpu) a->model = gpu_alloc(e, a->size);
+    uint64_t end = e->next;
+    if (context_tail_tokens(e->max_seq)) {
+        a->max_frames = ASR_MAX_FRAMES;   // already proven against the exact layout with the guard
+    } else {
+        uint64_t aligned;
+        if (context_bump(&end, e->mem_size, 0, &aligned)) return -1;
+        uint64_t room = e->mem_size - aligned;
+        if (in_gpu > room || ASR_FIXED_BUDGET + ASR_MIN_FRAMES * ASR_FRAME_BYTES > room - in_gpu)
+            return -1;   // not even 4 s of audio
+        uint64_t mf = (room - in_gpu - ASR_FIXED_BUDGET) / ASR_FRAME_BYTES;
+        a->max_frames = (uint32_t)(mf > ASR_MAX_FRAMES ? ASR_MAX_FRAMES : mf);
+        end = e->next;
+    }
+    if (asr_layout(e, a, model, in_gpu, a->max_frames, &end)) return -1;
     int f = open(a->path, O_RDONLY);
-    if (f < 0) goto fail;
+    if (f < 0) return -1;
     uint64_t done = 0;
     while (done < a->size) {
         uint64_t n = a->size - done < (32ull << 20) ? a->size - done : 32ull << 20;
@@ -1514,28 +1884,13 @@ int asr_init(Engine* e, const char* dir, int model, int prompt) {
         done += r;
     }
     close(f);
-    if (done != a->size) goto fail;
+    if (done != a->size) return -1;
     a->mel = malloc(128 * 257 * 4);
-    memcpy(a->mel, (void*)(uintptr_t)AW(e, "mel"), 128 * 257 * 4);
+    const AsrTensor* mel = at(e, "mel");
+    if (!a->mel || !mel || mel->off > a->size || 128 * 257 * 4 > a->size - mel->off) return -1;
+    memcpy(a->mel, (void*)(uintptr_t)(a->model + mel->off), 128 * 257 * 4);
 
     uint32_t MF = a->max_frames;
-    uint64_t T2max = 2ull * MF + 2;
-    a->sub_a = gpu_alloc(e, T2max * 32 * 256 * 4);      // conv1+dw1 out, then dw2 out; then the encoder buffers
-    a->sub_b = gpu_alloc(e, T2max * 32 * 256 * 4);      // pw1 out, then pw2 out
-    a->mel_in = gpu_alloc(e, (8ull * MF + 16) * 128 * 4);
-    a->pe = gpu_alloc(e, 2ull * MF * 1024 * 4);
-    if (!a->pe) goto fail;
-    a->ws_begin = a->sub_a, a->ws_end = a->pe + 2ull * MF * 1024 * 4;
-    if (nm) {
-        // the same work memory, laid out for Nemotron: its subsampling maps have 33 frequency bins (Parakeet's 32),
-        // but it needs no positional rows (pe)
-        uint64_t sub = (2ull * MF * 33 * 256 * 4 + 255) & ~255ull;
-        a->sub_a = a->ws_begin;
-        a->sub_b = a->sub_a + sub;
-        a->mel_in = a->sub_b + sub;
-        a->pe = 0;
-        if (a->mel_in + (8ull * MF + 16) * 128 * 4 > a->ws_end) goto fail;
-    }
     uint64_t p = a->sub_a;
     a->x = p, p += MF * 1024 * 4;
     a->h = p, p += MF * 1024 * 4;
@@ -1546,31 +1901,43 @@ int asr_init(Engine* e, const char* dir, int model, int prompt) {
     a->g2 = p, p += MF * 2048 * 4;
     a->g = p, p += MF * 1024 * 4;
     a->encp = p;
-    a->xh0 = gpu_alloc(e, 1280 * 4);
-    a->xh1 = gpu_alloc(e, 1280 * 4);
-    a->c0 = gpu_alloc(e, 640 * 4);
-    a->c1 = gpu_alloc(e, 640 * 4);
-    a->gates = gpu_alloc(e, 2560 * 4);
-    a->dec = gpu_alloc(e, 640 * 4);
-    a->jin = gpu_alloc(e, 640 * 4);
-    a->logits = gpu_alloc(e, (nm ? 13120 : 8256) * 4);
-    a->res = gpu_alloc(e, 256);
-    a->dummy = gpu_alloc(e, 640 * 4);
-    if (!a->dummy) goto fail;
     if (nm) {   // the prompt projector's bias for the language (the file has it in fp16 for each of the 128 prompts)
-        a->pbias = gpu_alloc(e, 2048 * 4);
-        const uint16_t* src = (const uint16_t*)(uintptr_t)AW(e, "prompt_b");
-        if (!a->pbias || !src) goto fail;
+        const AsrTensor* bias = at(e, "prompt_b");
+        if (!bias || bias->off > a->size || 128 * 2048 * 2 > a->size - bias->off) return -1;
+        const uint16_t* src = (const uint16_t*)(uintptr_t)(a->model + bias->off);
         for (int i = 0; i < 2048; i++) ((float*)(uintptr_t)a->pbias)[i] = half_to_float(src[a->prompt * 2048 + i]);
     }
+    e->next = end;
     a->ready = 1;
     return 0;
-fail:   // give back what was taken
-    if (a->flex_len) sceKernelMunmap((void*)(uintptr_t)a->model, a->flex_len);
-    e->next = next0;
+}
+
+static int asr_discard(Engine* e) {
+    Asr* a = &e->asr;
+    uint64_t address = a->flex_len ? a->model : e->asr_boot_model;
+    uint64_t bytes = a->flex_len ? a->flex_len : e->asr_boot_flex_len;
+    if (bytes && sceKernelMunmap((void*)(uintptr_t)address, bytes)) {
+        fail(e, "cannot release ASR startup reservation");
+        return -1;
+    }
     asr_free(a);
     memset(a, 0, sizeof(*a));
-    return -1;
+    e->asr_boot_model = e->asr_boot_flex_len = 0;
+    return 0;
+}
+
+int asr_init(Engine* e, const char* dir, int model, int prompt) {
+    if (e->asr_boot_model && e->asr_boot_kind != model) {
+        say("asr: startup memory reserved for the fallback model; skipping the unavailable selection");
+        return -1;
+    }
+    int r = asr_init_assets(e, dir, model, prompt);
+    if (r) {
+        if (asr_discard(e)) return -2;
+    } else {
+        e->asr_boot_model = e->asr_boot_flex_len = 0;
+    }
+    return r;
 }
 
 static void fft512(double* re, double* im) {   // in place, radix 2

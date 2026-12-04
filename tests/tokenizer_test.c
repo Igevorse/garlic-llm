@@ -79,7 +79,7 @@ static void test_heap_is_scan(void) {
     for (int r = 0; r < 20000; r++) {
         size_t n = make_text(s, 1 + next_rand() % 512, r % N_ALPHABETS);
         if (!n) continue;
-        int ka = bpe(&tok, (const uint8_t*)s, (int)n, a, 600);
+        int ka = bpe(&tok, (const uint8_t*)s, (int)n, a, 600, 0);
         int kb = bpe_heap(&tok, mem, 512, (const uint8_t*)s, (int)n, b);
         cases++;
         same += ka == kb && !memcmp(a, b, (size_t)ka * sizeof(uint32_t));
@@ -100,7 +100,7 @@ static void test_windows_are_whole(void) {
         if (r % 23 == 0) memset(s, 'a', n);   // (one letter again and again: every pair merges)
         int kw = bpe_heap(&tok, mem, 70000, (const uint8_t*)s, (int)n, whole);
         no_memory = r % 5 == 4;   // (now and then the fallback, windows of 512 bytes)
-        int kl = bpe_long(&tok, (const uint8_t*)s, (int)n, win, 70000);
+        int kl = bpe_long(&tok, (const uint8_t*)s, (int)n, win, 70000, 0);
         no_memory = 0;
         cases++;
         int ok = kw == kl && !memcmp(whole, win, (size_t)kw * sizeof(uint32_t));
@@ -158,6 +158,33 @@ static void test_short_text(void) {
     CHECK(decode(i512, k, b2) == 512);
 }
 
+static void test_complete(void) {
+    static char text[100000], back[100000];
+    static uint32_t ids[24577], legacy[24576];
+    const uint32_t sentinel = UINT32_MAX;
+    ids[3] = sentinel;
+    CHECK(tok_encode_complete(&tok, "1234", 3, ids, 3) == 3 && ids[3] == sentinel);
+    CHECK(tok_encode_complete(&tok, "1234", 4, ids, 3) == TOK_ENCODE_FULL && ids[3] == sentinel);
+    CHECK(tok_encode_complete(&tok, "  ", 2, ids, 0) == TOK_ENCODE_FULL);
+    CHECK(tok_encode_complete(&tok, "", 0, ids, 0) == 0);
+    CHECK(tok_encode_complete(&tok, "", SIZE_MAX, ids, 3) == TOK_ENCODE_ERROR);
+    int k = tok_encode_complete(&tok, "a\0b", 3, ids, 16);
+    CHECK(k > 0 && decode(ids, k, back) == 3 && !memcmp(back, "a\0b", 3));
+
+    // A very long single pre-token with a known one-token prefix. All remaining bytes must fit.
+    size_t n = make_text(text + 1, 20000, 0) + 1;
+    text[0] = '1';
+    k = tok_encode(&tok, text, legacy, 24576);
+    CHECK(k > 512 && k < 24576);
+    CHECK(tok_encode_complete(&tok, text, n, ids, k) == k && !memcmp(ids, legacy, (size_t)k * sizeof(*ids)));
+    ids[k - 1] = sentinel;
+    CHECK(tok_encode_complete(&tok, text, n, ids, k - 1) == TOK_ENCODE_FULL && ids[k - 1] == sentinel);
+    no_memory = 1;
+    CHECK(tok_encode_complete(&tok, text, n, ids, k) == TOK_ENCODE_NOMEM);
+    CHECK(tok_encode(&tok, text, ids, 24576) == k);   // native callers still have the fallback
+    no_memory = 0;
+}
+
 int main(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1] : "chat/assets/tokenizer.bin";
     FILE* f = fopen(path, "rb");
@@ -178,6 +205,7 @@ int main(int argc, char** argv) {
     test_windows_are_whole();
     test_long_text();
     test_short_text();
+    test_complete();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

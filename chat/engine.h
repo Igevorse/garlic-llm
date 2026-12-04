@@ -181,20 +181,26 @@ typedef struct {
     uint64_t model, rope, layer_cache, attn_part;
     uint64_t *kc, *vc;            // per layer: KV cache (full attention) or conv state / delta-rule state (DeltaNet)
     uint64_t conv_n, state_bytes;
-    // Qwen3.5: each full layer's cache is two halves (ATTN_SPLIT in shaders/attn.h); the second halves of all the
-    // layers form one block [kv_hi, kv_hi + kv_split) that may be lent out while the context stays under max_seq / 2
+    // Qwen3.5: the upper halves (ATTN_SPLIT in shaders/attn.h) or upper TurboQuant banks of all the layers form
+    // one block [kv_hi, kv_hi + kv_split) that may be lent out while the context stays under lend_ctx.
     uint64_t kv_hi, kv_split;
-    uint32_t ctx_limit;           // positions the conversation may use: max_seq, or max_seq / 2 while kv_hi is lent
-    uint32_t lend_ctx;            // ctx_limit while kv_hi is lent (max_seq with the TurboQuant cache)
+    uint32_t ctx_limit;           // positions the conversation may use: max_seq, or lend_ctx while kv_hi is lent
+    uint32_t lend_ctx;            // ctx_limit while kv_hi is lent (max_seq when kv_hi is spare memory)
+    const char* context_reason;
+    uint64_t context_cap;
+    uint64_t boot_layout_mark;   // after the fixed GPU allocations, before the candidate model layout
+    uint64_t asr_boot_model, asr_boot_flex_len;   // acquired before committing to the extended layout
+    int asr_boot_kind;                          // ASR model that owns that reservation
     // TurboQuant 4-bit KV cache (shaders/attn_tq.h). The whole context fits in a third of the memory, so kv_hi is a
     // block of its own: lending it does not shorten an 8K context.
     int tq;
     uint64_t tq_tab;              // 40 words for the kernels: levels, boundaries, sign bits (pc/turboquant.py)
     const GpuKernel *k_qk_tq, *k_attn_tq, *k_comb_tq;
-    // With TurboQuant the context is 16K: positions 0..8191 in the cache block, 8192..16383 at tq_split bytes
-    // further, inside kv_hi (so while kv_hi is lent the context is 8K, lend_ctx)
-    uint64_t tq_split;
-    int tq16;                     // kernels.bin's TurboQuant kernels take tq_split (16K of context)
+    uint64_t tq_split;            // byte stride between 8K banks
+    uint64_t tq_tail_k[32];       // the third bank's K block for each full attention layer
+    int tq16;                     // legacy kernels.bin's TurboQuant kernels take tq_split (16K of context)
+    int tq_banked;                // 9B ABI with explicit bank and attention-part strides
+    uint32_t tq_part_stride;      // number of 64-token blocks provisioned per attention head
     // The prompt in batches of up to PF_ROWS tokens (shaders/prefill.h): row buffers for the residual (pf_x),
     // its norm (pf_xn), the projections (pf_a: DeltaNet input, q|k|v|gate or gate|up) and their products (pf_h:
     // attention or delta-rule output, SiLU(gate) * up)
@@ -203,6 +209,7 @@ typedef struct {
     const GpuKernel *k_mm4r, *k_mm3r, *k_rmsr, *k_silur, *k_sigr, *k_convr, *k_deltar;
     double pf_seconds;            // GPU time of the last batched prompt (diagnostics)
     uint64_t submit_tsc;          // when the last submission went to the GPU (submit_go)
+    int gpu_pending;              // do not reuse GPU storage if completion could not be confirmed
     // the fastest product kernel for each matrix shape, timed at start-up (engine.c mm_tune): [0] for batches of
     // more than 16 tokens, [1] for up to 16; r = tokens per group of that kernel
     struct { uint32_t fmt, rows, cols, r[2]; const GpuKernel* k[2]; } pf_mm[8];
@@ -241,7 +248,11 @@ extern int eng_margin_mb;
 extern const char* eng_model_dir;
 extern const char* eng_mtp_dir;
 // Reads model.idx and kernels.bin from assets_dir, reserves GPU memory and loads the weights file.
-int engine_init(Engine* e, const char* assets_dir, ProgressFn progress, void* user);
+int engine_init(Engine* e, const char* assets_dir, int asr_model, ProgressFn progress, void* user);
+// Before serving requests only: discard the provisional speech/model layout and load the model into the 16K layout.
+int engine_startup_fallback(Engine* e, const char* reason, ProgressFn progress, void* user);
+// NULL if the provisional extended layout passed live startup checks or this is a legacy layout.
+const char* engine_startup_issue(const Engine* e, int voice_ready, int mtp_ready);
 // Runs n tokens through the model starting at position pos0 and samples the token after the last one.
 // temperature 0 = greedy. Returns 0 and the sampled token in *next, or -1 with e->error set.
 // (n >= 4 goes through the layers in batches of up to 32 tokens, shaders/prefill.h, unless e->pf_off.)
@@ -257,7 +268,8 @@ void engine_reset(Engine* e);
 uint64_t engine_state_size(const Engine* e);
 int engine_state_copy(Engine* e, uint64_t buf, int save);
 // Load the dictation model (ASR_PARAKEET or ASR_NEMOTRON; prompt: Nemotron's language) into the GPU memory still
-// free (after engine_init). 0 if ready, -1 if missing or too big (nothing is kept then: the other one can be tried).
+// free (after engine_init). 0 if ready, -1 if unavailable (nothing is kept then: the other one can be tried).
+// Returns -2 if its flexible reservation could not be released.
 int asr_init(Engine* e, const char* assets_dir, int model, int prompt);
 int engine_flex_test(Engine* e);
 // Load T3 into the GPU memory still free. 0 if ready.
@@ -275,7 +287,8 @@ void t3_voice(Engine* e, const char* lang);
 // time): Parakeet's work buffers in voice mode, which are idle while T3 runs. 0 = one position per pass.
 void t3_scratch(Engine* e, uint64_t base, uint64_t size);
 // S3Gen: index, voice and kernels (no GPU memory). s3g_load reads the weights into `weights` and takes `scratch`
-// as its work memory. Then per sentence: s3g_begin (returns how many tokens it takes, -1 on error) and s3g_step
+// as its work memory without submitting GPU work. s3g_prepare tunes attention on first voice entry.
+// Then per sentence: s3g_begin (returns how many tokens it takes, -1 on error) and s3g_step
 // until it returns -1: each call runs one part on the GPU and returns how many new samples it put in out (0 for
 // the parts before the vocoder), -2 on error.
 int s3g_init(Engine* e, const char* assets_dir);
@@ -283,11 +296,12 @@ int s3g_init(Engine* e, const char* assets_dir);
 // next s3g_begin.
 void s3g_voice(Engine* e, const char* lang);
 int s3g_load(Engine* e, uint64_t weights, uint64_t wsize, uint64_t scratch, uint64_t ssize);
+int s3g_prepare(Engine* e);
 int s3g_begin(Engine* e, const uint16_t* tokens, int n, uint32_t seed);
 int s3g_step(Engine* e, float* out, int max);
-// Lend the second half of the language model's context (kv_hi, kv_split bytes): from then on ctx_limit is
-// lend_ctx (max_seq / 2; with the TurboQuant cache and 8K of context, kv_hi is spare memory and the context stays
-// max_seq), so positions past it must not be in use. engine_kv_return gives it back (contents are not kept).
+// Lend the upper cache area (kv_hi, kv_split bytes): from then on ctx_limit is
+// lend_ctx (with TurboQuant and 8K of context, kv_hi is spare memory and the context stays
+// max_seq), so positions past it must not be in use. A pending submission prevents either loan transition.
 uint64_t engine_kv_lend(Engine* e, uint64_t* size);
 void engine_kv_return(Engine* e);
 // 16 kHz mono audio -> UTF-8 text. Returns 0, or -1 with e->error set.

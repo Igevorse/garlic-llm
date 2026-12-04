@@ -16,7 +16,7 @@ Garlic LLM is a homebrew app for the PlayStation 4. It runs [Qwen3.5-9B](https:/
 
 | Feature | Details |
 |---|---|
-| **Text chat** | Qwen3.5-9B at 31–39 tokens/s, and up to 43 tokens/s on code. 16K-token context. |
+| **Text chat** | Qwen3.5-9B at 31–39 tokens/s, and up to 43 tokens/s on code. Up to 24,576 tokens of context with TurboQuant. |
 | **Voice conversation** | Speak and it answers aloud (Chatterbox) in English, Spanish, Portuguese, Russian, Italian, French and German. Version 1.21 adds Arabic and Japanese. |
 | **Dictation** | Hold a button and talk instead of typing. It understands 25 European languages (Parakeet TDT 0.6B v3). Version 1.21 adds Arabic, Japanese, Korean, Chinese, Turkish and Vietnamese (Nemotron 3.5 ASR), when the console or Settings is set to one of them. |
 | **Interface** | It follows the console's language: English, Spanish, Portuguese or Russian. Version 1.21 adds French, German, Arabic, Japanese, Simplified Chinese, Traditional Chinese and Korean, and lets you choose another one in Settings. |
@@ -106,7 +106,7 @@ A PS4 gives homebrew no compute API and no machine-learning library, so Garlic L
 - **Hand-written command buffers.** The app dispatches those kernels by writing PM4 packets itself, the low-level commands a graphics driver would normally generate.
 - **Speculative decoding.** Qwen3.5's own MTP head drafts up to two tokens ahead, and the full model verifies them in one pass.
 - **Custom Q4 and Q3 weights.** The 9B is stored in two formats made for these kernels. Q4 holds 4-bit weights and is used for most matrices and the output head. Q3 holds 3-bit weights (about 3.5 bits each with their scales) and is used for the two largest matrices of each layer, the MLP's gate and up projections. Storing everything in Q4 would take about 384 MiB more, which the console does not have free.
-- **4-bit attention cache.** The attention cache is quantized to 4 bits too, which is how a 16K context fits.
+- **4-bit attention cache.** The 9B tries 24,576 positions in Neo mode and 20,480 otherwise. It uses 16,384 unless dictation, speech, thinking and speculative decoding are ready and the reserved arena has at least 8 MiB left over. Spoken replies borrow the upper cache banks, leaving 8,192 positions until voice mode ends. The 4B and TurboQuant-off limits are unchanged. `/data/ps4ai_log.txt` reports the effective limits and any fallback reason.
 - **GPU-visible memory.** The weights live in "Garlic" memory, the PS4's name for the memory the GPU reads directly. That is where the project's name comes from.
 - **The rest is plain C.** The tokenizer, the user interface, the text renderer and the audio path run on the CPU. Python programs run on an embedded [MicroPython](https://micropython.org).
 
@@ -131,7 +131,7 @@ curl http://192.168.1.5:8080/v1/chat/completions \
 ```
 
 - `GET /v1/models`, `POST /v1/chat/completions` (`stream: true` for server-sent events), `GET /health`. `GET /` is the web chat and `GET /garlic/ui` its colours and language.
-- The context window is 16384 tokens. `GET /v1/models` reports it as `context_length`, so clients can size what they send. The messages, the tools' definitions and the reply share it, and `usage.prompt_tokens` counts the tools too. Without `max_tokens` the reply may use the rest of the window, so a long answer or a long tool call is not cut short. A request that does not fit gets `400` with the code `context_length_exceeded` and the numbers.
+- The API shares the native text context. `GET /v1/models` reports the selected limit as `context_length`, so clients can size what they send. The rendered messages, tool definitions, reasoning and reply share it, and `usage.prompt_tokens` counts the tools too. An explicit `max_tokens` still cannot exceed 16,384; when omitted, the reply may use the remaining window. A request that does not fit gets `400` with the code `context_length_exceeded`.
 - `GET /health` also says whether a request sent now would wait, for clients that can send it elsewhere: `{"status":"ok","busy":false,"waiting":0}`. `busy` is `true` while a request is being answered or the console itself uses the model (a chat reply, the keyboard, voice mode, dictation, a Python program); `waiting` counts the requests in line. It needs no API key.
 - The OpenAPI 3.1 description is at `GET /openapi.json` (also in [`chat/assets/openapi.json`](chat/assets/openapi.json)). It needs no API key.
 - Replies are generated the way the chat generates its own, speculative decoding included.
@@ -240,6 +240,7 @@ The scripts that made them from the original checkpoints are in `pc/`, and each 
 
 ## Troubleshooting
 
+- **Test the 16K fallback.** On a GoldHEN-enabled console, write a positive ceiling in MiB to `/data/garlic_context_cap_mb.txt` before starting Garlic (for example `4500`). It can only lower the budget used to decide whether 20K or 24K fits; it does not change the actual memory reservation or the 16K speech layout. Check the `context:` line in `/data/ps4ai_log.txt`, then remove the file to restore automatic selection.
 - **"Couldn't start".** A model file is missing or incomplete. Install the package again. With a build from source, check the files in `/data` against the table above.
 - **"This model can't be used"** (1.21). The chosen folder in `/data/garlic/models` does not match the built-in model, and the app started the built-in one. Convert the model again and copy it with `python pc/upload_model.py --model`, which checks the folder first.
 - **Dictation hears nothing.** Check that the console sees your microphone, and keep □ held while you speak.

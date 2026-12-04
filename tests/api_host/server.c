@@ -18,6 +18,7 @@
 
 #include "api.h"
 #include "api_proto.h"
+#include "context_layout.h"
 #include "host.h"
 #include "tokenizer.h"
 
@@ -37,7 +38,7 @@ static struct {
     struct {
         uint64_t ws_begin, ws_end;   // room for the kept state of a prompt's beginning
     } asr;
-} eng = {1, 16384, 16384, 0, 0, "", {0, 1 << 20}};
+} eng = {1, TEXT_CONTEXT_24K, TEXT_CONTEXT_24K, 0, 0, "", {0, 1 << 20}};
 static Tokenizer tok;
 static int api_snap_n, pos, need_close, hist_n, hist_done, thinking, think_turn, sys_pre;
 static unsigned seed = 1;

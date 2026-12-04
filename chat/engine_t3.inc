@@ -10,26 +10,61 @@ static const AsrTensor* t3t(T3* t, const char* name) {
     return NULL;
 }
 
-static void t3_tune(Engine* e, int verbose);
+static int t3_tune(Engine* e, int verbose);
+
+static int t3_layout(Engine* e, T3* t, uint64_t gpu_size, uint64_t* cursor) {
+    uint64_t p = *cursor, addr;
+    const uint64_t kv_k = 16ull * 64 * T3_MAX_SEQ * 2, kv_v = (uint64_t)T3_MAX_SEQ * 16 * (64 + 4);
+#define TAKE(field, bytes) do { \
+    if (!(addr = gpu_take(e, &p, (bytes)))) return -1; \
+    if (t) t->field = addr; \
+} while (0)
+    TAKE(model, gpu_size);
+    TAKE(rope, T3_MAX_SEQ * 64 * 4);
+    for (int i = 0; i < T3_LAYERS; i++) {
+        TAKE(kc[i], kv_k);
+        TAKE(vc[i], kv_v);
+    }
+    TAKE(x, 1024 * 4); TAKE(xn, 1024 * 4); TAKE(qkv, 3072 * 4);
+    TAKE(att, 1024 * 4); TAKE(o, 1024 * 4); TAKE(gu, 8192 * 4);
+    TAKE(hm, 4096 * 4); TAKE(logits, 6592 * 4);
+    TAKE(part, 16ull * (T3_MAX_SEQ / 64) * (64 + 2) * 4);
+    TAKE(staging, 32ull * 1024 * 4);
+    TAKE(parts, 4 * 1024 * 4);
+    TAKE(g_seen, 6656);
+    TAKE(g_res, 256);
+#undef TAKE
+    *cursor = p;
+    return 0;
+}
 
 int t3_init(Engine* e, const char* dir) {
     T3* t = &e->t3;
     memset(t, 0, sizeof(*t));
+    t->fd = -1;
     char path[256];
     size_t size;
     snprintf(path, sizeof(path), "%s/t3.idx", dir);
     uint8_t* d = read_file(path, &size);
-    if (!d || size < 152 || memcmp(d, "PT3I", 4)) {
+    if (!d || size < 152 + 128 || memcmp(d, "PT3I", 4)) {
         free(d);
         return -1;
     }
     memcpy(&t->nt, d + 4, 4);
+    if (!t->nt || t->nt > (size - 152 - 128) / 64) {
+        free(d);
+        return -1;
+    }
     memcpy(t->path, d + 8, 128);
     t->path[128] = 0;
     weights_locate(t->path);
     memcpy(&t->size, d + 136, 8);
     memcpy(&t->gpu_size, d + 144, 8);
     t->t = calloc(t->nt, sizeof(AsrTensor));
+    if (!t->t || !t->gpu_size || t->gpu_size > t->size) {
+        free(d);
+        return -1;
+    }
     for (uint32_t i = 0; i < t->nt; i++) {
         const uint8_t* r = d + 152 + i * 64;
         memcpy(t->t[i].name, r, 32);
@@ -68,15 +103,11 @@ int t3_init(Engine* e, const char* dir) {
     e->error[0] = 0;
 
     // GPU memory: weights, RoPE table, KV cache (K fp16, V int8 + scales), activations, input rows
-    const uint64_t kv_k = 16ull * 64 * T3_MAX_SEQ * 2, kv_v = (uint64_t)T3_MAX_SEQ * 16 * 64 + T3_MAX_SEQ * 16 * 4;
-    uint64_t need = t->gpu_size + T3_MAX_SEQ * 64 * 4 + T3_LAYERS * (kv_k + kv_v) + (1u << 20);
-    uint64_t free_bytes = e->mem_size - ((e->next + 255) & ~255ull);
-    if (free_bytes < need) {
-        snprintf(e->error, sizeof(e->error), "T3 needs %u MiB, %u MiB free", (unsigned)(need >> 20),
-                 (unsigned)(free_bytes >> 20));
+    uint64_t end = e->next;
+    if (t3_layout(e, t, t->gpu_size, &end)) {
+        fail(e, "T3 does not fit in the reserved arena");
         return -1;
     }
-    t->model = gpu_alloc(e, t->gpu_size);
     t->fd = open(t->path, O_RDONLY);
     if (t->fd < 0) return -1;
     uint64_t done = 0;
@@ -87,24 +118,12 @@ int t3_init(Engine* e, const char* dir) {
         done += r;
     }
     if (done != t->gpu_size) return -1;
-    t->rope = gpu_alloc(e, T3_MAX_SEQ * 64 * 4);
     float* rp = (float*)(uintptr_t)t->rope;
     for (int p = 0; p < T3_MAX_SEQ; p++)
         for (int j = 0; j < 32; j++) {
             double a = p * (double)t->inv_freq[j];
             rp[p * 64 + j] = (float)cos(a), rp[p * 64 + 32 + j] = (float)sin(a);
         }
-    for (int i = 0; i < T3_LAYERS; i++) t->kc[i] = gpu_alloc(e, kv_k), t->vc[i] = gpu_alloc(e, kv_v);
-    t->x = gpu_alloc(e, 1024 * 4), t->xn = gpu_alloc(e, 1024 * 4), t->qkv = gpu_alloc(e, 3072 * 4);
-    t->att = gpu_alloc(e, 1024 * 4), t->o = gpu_alloc(e, 1024 * 4), t->gu = gpu_alloc(e, 8192 * 4);
-    t->hm = gpu_alloc(e, 4096 * 4), t->logits = gpu_alloc(e, 6592 * 4);
-    t->part = gpu_alloc(e, (16ull * (T3_MAX_SEQ / 64) * 64 + 2 * 16 * (T3_MAX_SEQ / 64)) * 4);
-    t->staging = gpu_alloc(e, 32ull * 1024 * 4);
-    if (!t->staging) return -1;
-    t->parts = gpu_alloc(e, 4 * 1024 * 4);
-    t->g_seen = gpu_alloc(e, 6656);
-    t->g_res = gpu_alloc(e, 256);
-    if (!t->parts || !t->g_seen || !t->g_res) return -1;
     // rows of the speech tables kept in memory (the file is read once per row): 1024 token rows, 512 position rows
     t->emb_cache = malloc(1024 * 2048);
     t->emb_tag = malloc(1024 * sizeof(int32_t));
@@ -127,8 +146,9 @@ int t3_init(Engine* e, const char* dir) {
         }
     }
     free(pd);
+    if (t3_tune(e, 1)) return -1;
     t->ready = 1;
-    t3_tune(e, 1);
+    e->next = end;
     return 0;
 }
 
@@ -318,21 +338,30 @@ static double t3_time(Engine* e, int what, uint32_t pos) {
 }
 
 // Plain or split products for o and down, whichever is faster here; verbose logs the time of each kind of step.
-static void t3_tune(Engine* e, int verbose) {
+static int t3_tune(Engine* e, int verbose) {
     T3* t = &e->t3;
     double best = 1e9;
     uint32_t pick = 1;
     for (uint32_t k = 1; k <= 4; k *= 2) {
         t->nks = k;
-        double ms = t3_time(e, 3, 100) + t3_time(e, 6, 100);
+        double o = t3_time(e, 3, 100);
+        if (o < 0) return -1;
+        double down = t3_time(e, 6, 100);
+        if (down < 0) return -1;
+        double ms = o + down;
         if (verbose) say("T3 o+down with %u K slices: %.2f ms per token", k, ms);
         if (ms > 0 && ms < best) best = ms, pick = k;
     }
     t->nks = pick;
     if (verbose) {
         static const char* names[8] = {"rmsnorm", "qkv", "attention", "o", "gate|up", "silu", "down", "whole pass"};
-        for (int w = 0; w < 8; w++) say("T3 %s: %.2f ms per token (position 100)", names[w], t3_time(e, w, 100));
+        for (int w = 0; w < 8; w++) {
+            double ms = t3_time(e, w, 100);
+            if (ms < 0) return -1;
+            say("T3 %s: %.2f ms per token (position 100)", names[w], ms);
+        }
     }
+    return 0;
 }
 
 

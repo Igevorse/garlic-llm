@@ -29,8 +29,10 @@
 // their cache by position, so they need no copy. Anything else that runs the model or uses that memory (the chat,
 // dictation, voice, Python) sets api_snap_n to 0.
 
-#define API_IDS 16384             // tokens a job's prompt may have: the longest context of the app
-#define API_TAIL 128              // kept free for the assistant's turn after the messages (and a named tool's start)
+#include "context_layout.h"
+
+#define API_IDS TEXT_CONTEXT_24K  // tokens a job's prompt may have: the longest context of the app
+#define API_THINK_TAIL 128        // conservative allowance for the assistant turn when budgeting reasoning
 #define API_THINK_MIN 64          // the least reasoning worth starting; with less room the reply comes without
 #define API_ANSWER_MIN 512        // without max_tokens: the room reasoning leaves for the answer at least
 #define API_CHUNK 256             // tokens read per engine call: a client that leaves or Circle stops a long prompt
@@ -72,38 +74,64 @@ static size_t api_trim_end(const char* p, size_t n) {
     return n;
 }
 
+enum {
+    API_PROMPT_INVALID = -1, API_PROMPT_FULL = -2, API_PROMPT_BAD_CALLS = -3,
+    API_PROMPT_NOMEM = -4, API_PROMPT_ENCODE_ERROR = -5,
+};
+
+typedef struct {
+    int n, error;
+} ApiPrompt;
+
+static void api_prompt_id(ApiPrompt* p, uint32_t id) {
+    if (p->error) return;
+    if (p->n == API_IDS) p->error = API_PROMPT_FULL;
+    else api_ids[p->n++] = id;
+}
+
+static void api_prompt_bytes(ApiPrompt* p, const char* text, size_t len) {
+    if (p->error || !len) return;
+    int k = tok_encode_complete(&tok, text, len, api_ids + p->n, API_IDS - p->n);
+    if (k >= 0) p->n += k;
+    else if (k == TOK_ENCODE_FULL) p->error = API_PROMPT_FULL;
+    else if (k == TOK_ENCODE_NOMEM) p->error = API_PROMPT_NOMEM;
+    else p->error = API_PROMPT_ENCODE_ERROR;
+}
+
+static void api_prompt_text(ApiPrompt* p, const char* text) {
+    api_prompt_bytes(p, text, strlen(text));
+}
+
 // Text into ids, with the tool tags as Qwen's special tokens (the tokenizer reads them as plain text).
-static int api_encode_text(uint32_t* ids, int n, int max, const char* text) {
+static void api_prompt_tagged(ApiPrompt* p, const Sb* text) {
     static const struct {
         const char* tag;
         size_t len;
         uint32_t off;
     } tags[] = {{"<tool_call>", 11, 13}, {"</tool_call>", 12, 14}, {"<tool_response>", 15, 21}, {"</tool_response>", 16, 22}};
-    const char* p = text;
-    Sb span;
-    sb_init(&span);
-    while (*p && n < max) {
-        const char* best = NULL;
-        int bk = -1;
-        for (int k = 0; k < 4; k++) {
-            const char* hit = strstr(p, tags[k].tag);
-            if (hit && (!best || hit < best)) best = hit, bk = k;
+    if (p->error || !text->n) return;
+    const char *at = text->p, *end = at + text->n;
+    for (const char* q = at; q < end && !p->error;) {
+        q = memchr(q, '<', (size_t)(end - q));
+        if (!q) break;
+        size_t k = 0;
+        for (; k < sizeof(tags) / sizeof(tags[0]); k++) {
+            if ((size_t)(end - q) >= tags[k].len && !memcmp(q, tags[k].tag, tags[k].len)) break;
         }
-        if (!best) {
-            n = encode_into(ids, n, max, p);
-            break;
+        if (k == sizeof(tags) / sizeof(tags[0])) {
+            q++;
+            continue;
         }
-        if (best > p) {
-            span.n = 0;
-            sb_add(&span, p, (size_t)(best - p));
-            if (span.oom) break;
-            n = encode_into(ids, n, max, span.p);
-        }
-        if (n < max) ids[n++] = IM_START + tags[bk].off;
-        p = best + tags[bk].len;
+        api_prompt_bytes(p, at, (size_t)(q - at));
+        api_prompt_id(p, IM_START + tags[k].off);
+        at = q += tags[k].len;
     }
-    sb_free(&span);
-    return n;
+    api_prompt_bytes(p, at, (size_t)(end - at));
+}
+
+static void api_prompt_end(ApiPrompt* p) {
+    api_prompt_id(p, IM_END);
+    api_prompt_text(p, "\n");
 }
 
 // one server-sent event; -1 if the client went away
@@ -148,14 +176,14 @@ static void api_role(char* role) {
 
 // The messages of the prompt, as Qwen3.5's chat template writes them (see the top of this file). The last user
 // message's reasoning switch is taken out of its text (into *think_switch: 1, 0 or -1, see api_think_switch).
-// *tool_turn is 1 if the conversation ends with tool results. Returns the number of ids, -1 if a message is
-// malformed, -3 if an assistant message's tool_calls are, or -2 if the messages do not fit API_IDS. The limit counts
-// tokens, not bytes: a long conversation may use the whole context. (Every token stands for one byte or more, so the
-// turn after the messages fits API_TAIL.)
+// *tool_turn is 1 if the conversation ends with tool results. Returns the number of ids or an API_PROMPT_* error.
+// The limit counts tokens, not bytes: a long conversation may use the whole context.
+// The assistant's turn and the reply have to fit in the active context as well.
+// They are checked separately, after the messages are rendered.
 static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switch, int* tool_turn) {
-    const int cap = API_IDS - API_TAIL;   // where the messages must end
     int has_tools = cr->n_tools > 0 && cr->tool_choice != TOOL_NONE;
-    int n = 0, i = 0, query = -1;
+    int i = 0, query = -1;
+    ApiPrompt p = {0, 0};
     *think_switch = -1;
     *tool_turn = 0;
     // the question this reply answers: the last user message that is not only tool results
@@ -163,7 +191,12 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         Sb c;
         sb_init(&c);
         char role[16] = "user";
-        if (api_message(pool, m, role, sizeof(role), &c) == 0) {
+        int ok = api_message(pool, m, role, sizeof(role), &c) == 0;
+        if (c.oom) {
+            sb_free(&c);
+            return API_PROMPT_NOMEM;
+        }
+        if (ok) {
             api_role(role);
             api_trim(&c);
             int results = c.n >= 31 && !strncmp(c.p, "<tool_response>", 15) && !strcmp(c.p + c.n - 16, "</tool_response>");
@@ -179,6 +212,10 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         sb_init(&own);
         char role[16] = "user";
         int own_ok = m >= 0 && api_message(pool, m, role, sizeof(role), &own) == 0;
+        if (own.oom) {
+            sb_free(&own);
+            return API_PROMPT_NOMEM;
+        }
         if (own_ok) api_role(role);
         if (own_ok && api_role_is(role, "system")) {   // (it goes in this message: the loop below skips it)
             m = pool[m].next;
@@ -187,19 +224,21 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         } else {
             own.n = 0;
         }
-        api_system_tools(pool, cr, own.n ? own.p : "", &sys);
-        sb_free(&own);
-        if (sys.oom) {
-            sb_free(&sys);
-            return -1;
+        api_system_tools(pool, cr, "", &sys);
+        if (own.n) {
+            sb_str(&sys, "\n\n");
+            sb_add(&sys, own.p, own.n);
         }
-        api_ids[n++] = IM_START;
-        n = encode_into(api_ids, n, cap, "system\n");
-        n = api_encode_text(api_ids, n, cap, sys.p);
+        sb_free(&own);
+        if (sys.oom) p.error = API_PROMPT_NOMEM;
+        else {
+            api_prompt_id(&p, IM_START);
+            api_prompt_text(&p, "system\n");
+            api_prompt_tagged(&p, &sys);
+            api_prompt_end(&p);
+        }
         sb_free(&sys);
-        if (n + 2 > cap) return -2;
-        api_ids[n++] = IM_END;
-        n = encode_into(api_ids, n, cap, "\n");
+        if (p.error) return p.error;
     }
     int in_results = 0;   // inside the user turn that holds tool results
     for (; m >= 0; m = pool[m].next, i++) {
@@ -213,10 +252,11 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
         int assistant = api_role_is(role, "assistant");
         int n_calls = ok && assistant ? api_assistant_tool_calls(pool, m, &calls) : 0;
         if (!ok || n_calls < 0 || content.oom || calls.oom) {
+            int r = content.oom || calls.oom ? API_PROMPT_NOMEM : ok ? API_PROMPT_BAD_CALLS : API_PROMPT_INVALID;
             sb_free(&content);
             sb_free(&calls);
             sb_free(&reasoning);
-            return ok && n_calls < 0 ? -3 : -1;
+            return r;
         }
         api_trim(&content);
         if (assistant) {   // its reasoning: the message's reasoning_content, else what its text holds before </think>
@@ -229,82 +269,80 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
                 api_drop_think(&content, &reasoning);
             }
         }
+        if (reasoning.oom) p.error = API_PROMPT_NOMEM;
         if (i == query) *think_switch = api_think_switch(&content);
         if (in_results && !api_role_is(role, "tool")) {
-            api_ids[n++] = IM_END;
-            n = encode_into(api_ids, n, cap, "\n");
+            api_prompt_end(&p);
             in_results = 0;
         }
         if (api_role_is(role, "tool")) {
             if (!in_results) {
-                api_ids[n++] = IM_START;
-                n = encode_into(api_ids, n, cap, "user");
+                api_prompt_id(&p, IM_START);
+                api_prompt_text(&p, "user");
                 in_results = 1;
             }
-            n = encode_into(api_ids, n, cap, "\n");
-            if (n < cap) api_ids[n++] = TOOL_RESP;
-            n = encode_into(api_ids, n, cap, "\n");
-            if (content.p) n = api_encode_text(api_ids, n, cap, content.p);
-            n = encode_into(api_ids, n, cap, "\n");
-            if (n < cap) api_ids[n++] = TOOL_RESP_END;
+            api_prompt_text(&p, "\n");
+            api_prompt_id(&p, TOOL_RESP);
+            api_prompt_text(&p, "\n");
+            api_prompt_tagged(&p, &content);
+            api_prompt_text(&p, "\n");
+            api_prompt_id(&p, TOOL_RESP_END);
         } else {
-            api_ids[n++] = IM_START;
-            n = encode_into(api_ids, n, cap, role);
-            n = encode_into(api_ids, n, cap, "\n");
+            api_prompt_id(&p, IM_START);
+            api_prompt_text(&p, role);
+            api_prompt_text(&p, "\n");
             if (assistant && i > query && eng.qwen35) {   // (a turn after the question keeps its reasoning)
-                if (n < cap) api_ids[n++] = THINK;
-                n = encode_into(api_ids, n, cap, "\n");
-                if (reasoning.p) n = encode_into(api_ids, n, cap, reasoning.p);
-                n = encode_into(api_ids, n, cap, "\n");
-                if (n < cap) api_ids[n++] = THINK_END;
-                n = encode_into(api_ids, n, cap, "\n\n");
+                api_prompt_id(&p, THINK);
+                api_prompt_text(&p, "\n");
+                api_prompt_bytes(&p, reasoning.p, reasoning.n);
+                api_prompt_text(&p, "\n");
+                api_prompt_id(&p, THINK_END);
+                api_prompt_text(&p, "\n\n");
             }
-            if (content.p) n = api_encode_text(api_ids, n, cap, content.p);
+            api_prompt_tagged(&p, &content);
             if (n_calls) {
-                if (content.n) n = encode_into(api_ids, n, cap, "\n\n");
-                n = api_encode_text(api_ids, n, cap, calls.p);
+                if (content.n) api_prompt_text(&p, "\n\n");
+                api_prompt_tagged(&p, &calls);
             }
-            if (n + 2 <= cap) {
-                api_ids[n++] = IM_END;
-                n = encode_into(api_ids, n, cap, "\n");
-            }
+            api_prompt_end(&p);
         }
         sb_free(&content);
         sb_free(&calls);
         sb_free(&reasoning);
-        if (n + 2 > cap) return -2;   // the text filled what was left (it may have been cut): too long
+        if (p.error) return p.error;
     }
     if (in_results) {
-        api_ids[n++] = IM_END;
-        n = encode_into(api_ids, n, cap, "\n");
+        api_prompt_end(&p);
         *tool_turn = 1;
     }
-    return n;
+    return p.error ? p.error : p.n;
 }
 
 // The assistant's turn after the n ids of the messages: <think>\n to reason, or the empty thought block (as the chat
 // does, enable_thinking=false), then the start of the call that tool_choice asks for (also in *forced). *head is
-// where the turn's "assistant\n" ends (the state worth keeping, see the top of this file). Returns the number of ids.
+// where the turn's "assistant\n" ends (the state worth keeping, see the top of this file). Returns the number of ids or an API_PROMPT_* error.
 static int api_turn(int n, int think, const ChatRequest* cr, Sb* forced, int* head) {
-    api_ids[n++] = IM_START;
-    n = encode_into(api_ids, n, API_IDS, "assistant\n");
-    *head = n;
+    ApiPrompt p = {n, 0};
+    api_prompt_id(&p, IM_START);
+    api_prompt_text(&p, "assistant\n");
+    *head = p.n;
     if (eng.qwen35) {
-        api_ids[n++] = THINK;
-        if (think) return encode_into(api_ids, n, API_IDS, "\n");
-        n = encode_into(api_ids, n, API_IDS, "\n\n");
-        api_ids[n++] = THINK_END;
-        n = encode_into(api_ids, n, API_IDS, "\n\n");
+        api_prompt_id(&p, THINK);
+        api_prompt_text(&p, think ? "\n" : "\n\n");
+        if (think) return p.error ? p.error : p.n;
+        api_prompt_id(&p, THINK_END);
+        api_prompt_text(&p, "\n\n");
     }
-    if (cr->n_tools > 0 && (cr->tool_choice == TOOL_REQUIRED || cr->tool_choice == TOOL_NAMED)) {
+    if (!p.error && cr->n_tools > 0 && (cr->tool_choice == TOOL_REQUIRED || cr->tool_choice == TOOL_NAMED)) {
         sb_str(forced, "<tool_call>\n<function=");
         if (cr->tool_choice == TOOL_NAMED) {
             sb_str(forced, cr->tool_name);
             sb_str(forced, ">\n");
         }
-        n = api_encode_text(api_ids, n, API_IDS, forced->p);
+        if (forced->oom) p.error = API_PROMPT_NOMEM;
+        else api_prompt_tagged(&p, forced);
     }
-    return n;
+    return p.error ? p.error : p.n;
 }
 
 static int api_can_snap(void) {
@@ -368,18 +406,20 @@ static void api_error(int fd, const char* status_line, const char* message, cons
 }
 
 // The tokens of the tool block alone (api_system_tools without the request's own system text), written into
-// api_ids: only for the answer to a request that is refused (its prompt is not needed any more). -1 if it fills them.
+// api_ids: only for the answer to a request that is refused (its prompt is not needed any more).
 static int api_tools_tokens(const JNode* pool, const ChatRequest* cr) {
     Sb sys;
     sb_init(&sys);
     api_system_tools(pool, cr, "", &sys);
-    int n = sys.p && !sys.oom ? api_encode_text(api_ids, 0, API_IDS, sys.p) : -1;
+    ApiPrompt p = {0, 0};
+    if (sys.oom) p.error = API_PROMPT_NOMEM;
+    else api_prompt_tagged(&p, &sys);
     sb_free(&sys);
-    return n >= API_IDS ? -1 : n;
+    return p.error ? p.error : p.n;
 }
 
 // The answer to a request that does not fit the context window, worded as OpenAI's (clients read the numbers in it):
-// prompt is the messages' tokens (-1: more than API_IDS - API_TAIL), completion the max_tokens asked for (0: none).
+// prompt is the rendered prompt's tokens (-1: more than API_IDS), completion the max_tokens asked for (0: none).
 // It never says "tool" or "function": some clients take a 400 that does to mean that the server cannot call tools,
 // and stop sending them. The tools are "the schemas sent with the request".
 static void api_too_long(int fd, const JNode* pool, const ChatRequest* cr, int prompt, int completion) {
@@ -387,7 +427,7 @@ static void api_too_long(int fd, const JNode* pool, const ChatRequest* cr, int p
     int window = (int)eng.ctx_limit, k;
     if (prompt < 0)
         k = snprintf(msg, sizeof(msg), "This model's maximum context length is %d tokens. However, your messages take "
-                     "more than %d tokens.", window, API_IDS - API_TAIL);
+                     "more than %d tokens.", window, API_IDS);
     else if (!completion)
         k = snprintf(msg, sizeof(msg), "This model's maximum context length is %d tokens. However, your messages take "
                      "%d tokens.", window, prompt);
@@ -400,14 +440,32 @@ static void api_too_long(int fd, const JNode* pool, const ChatRequest* cr, int p
         char what[48];
         if (cr->n_tools == 1) snprintf(what, sizeof(what), "The schema sent with the request takes");
         else snprintf(what, sizeof(what), "The %d schemas sent with the request take", cr->n_tools);
-        if (t < 0) k += snprintf(msg + k, sizeof(msg) - k, " %s more than %d of them.", what, API_IDS - 1);
-        else k += snprintf(msg + k, sizeof(msg) - k, " %s %d of them.", what, t);
+        if (t == API_PROMPT_FULL) k += snprintf(msg + k, sizeof(msg) - k, " %s more than %d of them.", what, API_IDS);
+        else if (t >= 0) k += snprintf(msg + k, sizeof(msg) - k, " %s %d of them.", what, t);
     }
     if (k > 0 && k < (int)sizeof(msg))
         snprintf(msg + k, sizeof(msg) - k, completion ? " Please reduce the length of the messages or completion."
                                                       : " Please reduce the length of the messages.");
     say("api: request refused: %s", msg);
     api_error(fd, "HTTP/1.1 400 Bad Request", msg, "invalid_request_error", "context_length_exceeded");
+}
+
+static void api_prompt_error(int fd, const JNode* pool, const ChatRequest* cr, int r) {
+    if (r == API_PROMPT_FULL) {
+        api_too_long(fd, pool, cr, -1, cr->max_tokens);
+    } else if (r == API_PROMPT_INVALID || r == API_PROMPT_BAD_CALLS) {
+        const char* why = r == API_PROMPT_INVALID ? "A message is malformed: it needs a 'role', and 'content' must be a "
+                                                   "string or an array of parts."
+                                                 : "An assistant message's 'tool_calls' are malformed: each needs a "
+                                                   "function with a 'name'.";
+        say("api: request refused: %s", why);
+        api_error(fd, "HTTP/1.1 400 Bad Request", why, "invalid_request_error", "invalid_body");
+    } else {
+        const char* why = r == API_PROMPT_NOMEM ? "Not enough memory to tokenize the messages."
+                                               : "Could not tokenize the messages.";
+        say("api: request refused: %s", why);
+        api_error(fd, "HTTP/1.1 500 Internal Server Error", why, "server_error", "tokenization_error");
+    }
 }
 
 static int api_is_blank(const uint8_t* p, int n) {
@@ -433,18 +491,8 @@ static void api_job(ApiJob* job) {
     }
     int think_switch, tool_turn;
     int n = api_prompt(pool, &cr, &think_switch, &tool_turn);
-    if (n == -1 || n == -3) {
-        free(pool);
-        const char* why = n == -1 ? "A message is malformed: it needs a 'role', and 'content' must be a string or an "
-                                    "array of parts."
-                                  : "An assistant message's 'tool_calls' are malformed: each needs a function with a "
-                                    "'name'.";
-        say("api: request refused: %s", why);
-        api_error(job->fd, "HTTP/1.1 400 Bad Request", why, "invalid_request_error", "invalid_body");
-        return;
-    }
     if (n < 0) {
-        api_too_long(job->fd, pool, &cr, -1, cr.max_tokens);
+        api_prompt_error(job->fd, pool, &cr, n);
         free(pool);
         return;
     }
@@ -456,7 +504,7 @@ static void api_job(ApiJob* job) {
     int want = think_switch >= 0 ? think_switch : cr.think >= 0 ? cr.think : think_on;
     int think_budget = 0;
     if (want && eng.qwen35 && !forced_call) {
-        think_budget = (int)eng.ctx_limit - (n + API_TAIL) - (auto_max ? API_ANSWER_MIN : cr.max_tokens) - 64;
+        think_budget = (int)eng.ctx_limit - (n + API_THINK_TAIL) - (auto_max ? API_ANSWER_MIN : cr.max_tokens) - 64;
         if (think_budget > think_cap) think_budget = think_cap;
         if (think_budget < API_THINK_MIN) think_budget = 0;
     }
@@ -464,8 +512,14 @@ static void api_job(ApiJob* job) {
     Sb text;   // the reply (all of it), beginning with the call tool_choice asked for
     sb_init(&text);
     n = api_turn(n, think, &cr, &text, &head);
+    if (n < 0) {
+        api_prompt_error(job->fd, pool, &cr, n);
+        sb_free(&text);
+        free(pool);
+        return;
+    }
     if (auto_max) cr.max_tokens = (int)eng.ctx_limit - n - 2 - (think ? think_budget + 64 : 0);
-    if (cr.max_tokens < 1 || n + cr.max_tokens + 2 > (int)eng.ctx_limit) {
+    if (cr.max_tokens < 1 || !context_prompt_fits((uint32_t)n, (uint32_t)cr.max_tokens, eng.ctx_limit)) {
         sb_free(&text);
         api_too_long(job->fd, pool, &cr, n, auto_max ? 0 : cr.max_tokens);
         free(pool);

@@ -4,8 +4,8 @@
 // and its samples are queued for playback (audio_out.c). The GPU does one unit of work at a time: a token of the
 // language model, or a step of the voice, whichever the audio needs first. On screen, only the words already
 // spoken (as the audio plays), drawn by the voice screen's own thread (main.c). Memory: S3Gen's weights borrow the
-// second half of the language model's context (4096 tokens in voice mode; with the TurboQuant cache, a spare block
-// and the context stays at 8192) and its work buffers borrow Parakeet's,
+// upper cache area (4096 tokens in voice mode without TurboQuant, 8192 with it)
+// and its work buffers borrow dictation's,
 // which is idle while Garlic speaks.
 
 #include "audio_out.h"
@@ -20,6 +20,7 @@ typedef struct {
 } Spoken;
 
 static TtsTok tts_tok;
+static int tts_tokenizer_ready;
 static int tts_ready;       // tokenizer, T3 and S3Gen set up (the voice can be loaded)
 static int tts_loaded;      // S3Gen weights in the lent context, audio port open
 static struct {
@@ -61,30 +62,49 @@ static const char* lang_code(void) {
 }
 
 static void tts_boot(void) {
-    size_t n;
-    uint8_t* d = read_all(ASSETS "/tts_tok.bin", &n);
-    if (!d || ttstok_load(&tts_tok, d, n)) {
-        say("voice: tts_tok.bin missing");
-        return;
-    }
     // Russian stress marks (as the official tokenizer's RussianTextStresser), used in place
     static RuStress ru_stress;
-    uint8_t* rs = read_all(ASSETS "/ru_stress.bin", &n);
-    if (rs && !rustress_load(&ru_stress, rs, n)) tts_tok.ru = &ru_stress;
-    else say("voice: ru_stress.bin missing, Russian without stress marks");
     // Japanese kanji readings (as the official tokenizer's pykakasi); only the index is in memory
     static JaKana ja_kana;
-    if (!jakana_open(&ja_kana, ASSETS "/ja_kana.bin")) tts_tok.ja = &ja_kana;
-    else say("voice: ja_kana.bin missing, Japanese kanji are not read");
-    if (!eng.t3.ready || s3g_init(&eng, ASSETS)) {
-        say("voice: T3 %d, S3Gen %s", eng.t3.ready, eng.s3.ready ? "ok" : eng.error);
+    tts_ready = 0;
+    if (!tts_tokenizer_ready) {
+        size_t n;
+        uint8_t* d = read_all(ASSETS "/tts_tok.bin", &n);
+        if (!d || ttstok_load(&tts_tok, d, n)) {
+            free(d);
+            say("voice: tts_tok.bin missing or invalid");
+            return;
+        }
+        tts_tokenizer_ready = 1;
+        uint8_t* rs = read_all(ASSETS "/ru_stress.bin", &n);
+        if (rs && !rustress_load(&ru_stress, rs, n)) tts_tok.ru = &ru_stress;
+        else {
+            free(rs);
+            say("voice: ru_stress.bin missing, Russian without stress marks");
+        }
+        if (!jakana_open(&ja_kana, ASSETS "/ja_kana.bin")) tts_tok.ja = &ja_kana;
+        else say("voice: ja_kana.bin missing, Japanese kanji are not read");
+    }
+    if (!eng.t3.ready || !eng.asr.ready || s3g_init(&eng, ASSETS)) {
+        say("voice: T3 %d, ASR workspace %d, S3Gen %s", eng.t3.ready, eng.asr.ready,
+            eng.s3.ready ? "ok" : eng.error);
         return;
     }
     say("voice: %d S3Gen voices, Russian stress dictionary %u forms, Japanese dictionary %u words", eng.s3.nvoice,
         ru_stress.n_keys, ja_kana.n_words);
-    // T3 reads each piece's prompt in batches of up to 32 positions, in Parakeet's work buffers (idle while T3
+    // T3 reads each piece's prompt in batches of up to 32 positions, in dictation's work buffers (idle while T3
     // runs, as for S3Gen)
     t3_scratch(&eng, eng.asr.ws_begin, eng.asr.ws_end - eng.asr.ws_begin);
+    if (context_tail_tokens(eng.max_seq)) {
+        uint64_t size, loan = engine_kv_lend(&eng, &size);
+        int failed = !loan || s3g_load(&eng, loan, size, eng.asr.ws_begin, eng.asr.ws_end - eng.asr.ws_begin);
+        engine_kv_return(&eng);
+        if (failed) {
+            say("voice: startup S3Gen load failed (%s)", eng.error);
+            return;
+        }
+        say("voice: S3Gen weights verified at startup; attention calibration deferred");
+    }
     st_console_lang(lang_code());   // (text with kanji but no kana is Japanese on a Japanese console)
     tts_ready = 1;
     tts.msg = -1;
@@ -98,42 +118,41 @@ static void tts_stop(void) {   // drop what is being made and what is queued
 }
 
 // S3Gen stays loaded after voice mode with the TurboQuant cache (eng.tq), so entering voice mode again is instant.
-// kv_hi is then either a block of its own (8K) or the context's positions 8192.. (16K): the engine clears
+// kv_hi is then either a block of its own (8K) or the context's upper banks: the engine clears
 // eng.s3.loaded when a text conversation writes there (engine_run), and tts_enter reads the weights again. Without
 // TurboQuant (garlic_tq.txt = 0) the block goes back to the context on leaving and the weights are
 // read again on entering. Nothing of S3Gen lives in its work buffers between sentences (Parakeet's, which dictation
 // uses meanwhile): s3g_begin writes all its inputs anew.
 static int tts_keep(void) { return eng.tq; }
 
-// Voice mode on: lend the second half of the context to S3Gen's weights (a long conversation starts over, as its
-// tokens past the middle are about to be overwritten). With the TurboQuant cache (eng.tq) the lent block is spare
+// Voice mode on: lend the upper cache area to S3Gen's weights (a long conversation starts over if its
+// tokens would not fit with room for a reply). With a TurboQuant context of 8K, the lent block is spare
 // memory and the context stays whole (eng.lend_ctx = max_seq). Returns 1 if Garlic can speak.
 static int tts_enter(void) {
     tts.msg = -1, tts.stage = 0, tts.nsp = 0;
-    if (!tts_ready) return 0;
+    if (!tts_ready || eng.gpu_pending || aout_init(user_id)) return 0;
+    uint64_t wsize, w = engine_kv_lend(&eng, &wsize);
+    if (!w) return 0;
     if (pos > (int)eng.lend_ctx - 1024) {
-        pos = 0, need_close = 0;
+        pos = 0, need_close = 0, sys_pre = 0, hist_n = hist_done = 0;
         Msg* note = msg_new(MSG_NOTE);
         msg_append(note, tr(S_CONTEXT_FULL), strlen(tr(S_CONTEXT_FULL)));
     }
-    if (tts_loaded && eng.s3.loaded) {   // (kept from the last time: tts_keep)
-        engine_kv_lend(&eng, &(uint64_t){0});
-        say("voice: S3Gen still loaded; context %u tokens", eng.ctx_limit);
-        return 1;
-    }
-    if (tts_loaded) say("voice: S3Gen's weights were overwritten by the conversation; reading them again");
+    int cached = eng.s3.loaded;
     tts_loaded = 0;
-    draw_loading(1.0f, tr(S_VOICE_LOADING));
-    present();
-    uint64_t wsize, w = engine_kv_lend(&eng, &wsize);
     double t0 = now();
-    if (!w || aout_init(user_id) ||
-        s3g_load(&eng, w, wsize, eng.asr.ws_begin, eng.asr.ws_end - eng.asr.ws_begin)) {
-        say("voice: cannot load S3Gen (%s)", eng.error);
+    if (!cached) {
+        draw_loading(1.0f, tr(S_VOICE_LOADING));
+        present();
+    }
+    if ((!cached && s3g_load(&eng, w, wsize, eng.asr.ws_begin, eng.asr.ws_end - eng.asr.ws_begin)) ||
+        s3g_prepare(&eng)) {
+        say("voice: cannot prepare S3Gen (%s)", eng.error);
         engine_kv_return(&eng);
         return 0;
     }
-    say("voice: S3Gen loaded in %.2f s; context now %u tokens", now() - t0, eng.ctx_limit);
+    say("voice: S3Gen %s in %.2f s; context now %u tokens", cached ? "ready from cache" : "loaded",
+        now() - t0, eng.ctx_limit);
     tts_loaded = 1;
     return 1;
 }

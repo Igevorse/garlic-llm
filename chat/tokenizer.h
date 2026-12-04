@@ -21,6 +21,9 @@ typedef struct {
 int tok_load(Tokenizer* t, const uint8_t* data, size_t size);
 // plain text (no special tokens) -> ids; returns the number of ids written (at most max)
 int tok_encode(const Tokenizer* t, const char* utf8, uint32_t* out, int max);
+enum { TOK_ENCODE_FULL = -1, TOK_ENCODE_NOMEM = -2, TOK_ENCODE_ERROR = -3 };
+// Encode exactly len bytes. Use the output only on success (a nonnegative token count).
+int tok_encode_complete(const Tokenizer* t, const char* utf8, size_t len, uint32_t* out, int max);
 // raw bytes of one token (may be part of a UTF-8 character); special tokens give 0 bytes
 int tok_piece(const Tokenizer* t, uint32_t id, const uint8_t** bytes);
 

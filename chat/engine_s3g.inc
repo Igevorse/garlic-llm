@@ -48,8 +48,13 @@ static int s3_read_voice(const char* path, S3Voice* v) {
         free(d);
         return -1;
     }
-    v->ptok = malloc(v->np * 4);
-    v->pmel = malloc(v->nmel * 320);
+    v->ptok = malloc(v->np * 4ull);
+    v->pmel = malloc(v->nmel * 320ull);
+    if (!v->ptok || !v->pmel) {
+        free(v->ptok);
+        free(v->pmel);
+        return -1;
+    }
     memcpy(v->ptok, d + 12, v->np * 4);
     memcpy(v->pmel, d + 12 + v->np * 4, v->nmel * 320);
     memcpy(v->spk, d + 12 + v->np * 4 + v->nmel * 320, 320);
@@ -87,11 +92,20 @@ int s3g_init(Engine* e, const char* dir) {
     g->path[128] = 0;
     weights_locate(g->path);
     memcpy(&g->size, d + 136, 8);
+    if (!g->size || g->size > e->kv_split || !weights_available(g->path, g->size)) {
+        free(d);
+        fail(e, "S3Gen weights unavailable or too large for the speech loan");
+        return -1;
+    }
     if (size < 144 + (size_t)g->nt * 76) {
         free(d);
         return -1;
     }
     g->t = calloc(g->nt, sizeof(S3Tensor));
+    if (!g->t) {
+        free(d);
+        return -1;
+    }
     for (uint32_t i = 0; i < g->nt; i++) {
         const uint8_t* r = d + 144 + i * 76;
         S3Tensor* t = &g->t[i];
@@ -134,11 +148,10 @@ int s3g_init(Engine* e, const char* dir) {
 // between 2 waves), whichever is fastest on this console, timed once on made-up q, k, v of a 3 s sentence (464
 // frames) in the scratch block; another kernel than s3_attn only if it gives the same output (relative difference
 // < 1e-5: they add in a different order).
-static void s3_attn_tune(Engine* e) {
+static int s3_attn_tune(Engine* e) {
     S3G* g = &e->s3;
     static int done;
-    if (done) return;
-    done = 1;
+    if (done) return 0;
     const uint32_t T = 464;
     static const int ks[3] = {K3_ATTN, K3_ATTNS, K3_ATTNS2};
     static const uint32_t thr[3] = {64, 64, 128};
@@ -146,7 +159,7 @@ static void s3_attn_tune(Engine* e) {
     uint64_t qkv = (g->scratch + 255) & ~255ull, out[3];
     out[0] = qkv + T * 1536 * 4ull + 4096;
     for (int v = 1; v < 3; v++) out[v] = out[v - 1] + T * 512 * 4ull + 4096;
-    if (out[2] + T * 512 * 4ull > g->scratch + g->scratch_size) return;
+    if (out[2] + T * 512 * 4ull > g->scratch + g->scratch_size) return 0;
     float* x = (float*)(uintptr_t)qkv;
     uint32_t st = 12345;
     for (uint32_t i = 0; i < T * 1536; i++) {
@@ -162,7 +175,7 @@ static void s3_attn_tune(Engine* e) {
             begin(e);
             for (int r = 0; r < 8; r++)
                 dispatch(e, g->k[ks[v]], args(e, "ppu", qkv, out[v], T), (T + 63) / 64 * 8, thr[v]);
-            if (submit(e)) return;
+            if (submit(e)) return -1;
             if (e->last_gpu_seconds / 8 < best[v]) best[v] = e->last_gpu_seconds / 8;
         }
     const volatile float* a = (const volatile float*)(uintptr_t)out[0];
@@ -184,9 +197,12 @@ static void s3_attn_tune(Engine* e) {
     say("S3Gen CFM attention (%u frames): s3_attn %.2f ms, s3_attn_s %.2f ms (difference %.1e), s3_attn_s2 %.2f ms "
         "(difference %.1e); using %s", T, 1000 * best[0], 1000 * best[1], (double)rel[1], 1000 * best[2],
         (double)rel[2], names[pick]);
+    done = 1;
+    return 0;
 }
 
 int s3g_load(Engine* e, uint64_t weights, uint64_t wsize, uint64_t scratch, uint64_t ssize) {
+    if (e->gpu_pending) return -1;
     S3G* g = &e->s3;
     g->loaded = 0;
     if (!g->ready || wsize < g->size) {
@@ -215,7 +231,15 @@ int s3g_load(Engine* e, uint64_t weights, uint64_t wsize, uint64_t scratch, uint
     g->scratch = (scratch + 255) & ~255ull;
     g->scratch_size = ssize - (g->scratch - scratch);
     g->loaded = 1;
-    s3_attn_tune(e);
+    return 0;
+}
+
+int s3g_prepare(Engine* e) {
+    if (e->gpu_pending || !e->s3.loaded) return -1;
+    if (s3_attn_tune(e)) {
+        if (e->gpu_pending) return -1;
+        say("voice: S3Gen attention calibration failed (%s); using the default kernel", e->error);
+    }
     return 0;
 }
 

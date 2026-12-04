@@ -49,7 +49,8 @@ typedef struct {
     uint32_t nd;                  // draft rows: the first nd rows of lm_head (the most frequent tokens)
     Tensor t[MT_N];
     uint64_t base, size;          // the lent memory (T3's weights)
-    uint64_t model, table, kc, vc, tq_split;
+    uint64_t model, table, kc, vc, tq_split, tail_k;
+    uint32_t capacity;
     uint64_t E, Hc, X, x, xn, O, att, Q, L, raw, xs, st;
     const GpuKernel *k_emb, *k_draft, *k_accept, *k_convv, *k_commit, *k_deltav, *k_copyg, *k_rmsg;
     float theta;
@@ -69,21 +70,13 @@ static Spec g_spec;
 
 static uint64_t SW(Engine* e, int k) { (void)e; return g_spec.model + g_spec.t[k].off; }
 
-static const GpuKernel* kern_opt(Engine* e, const char* name) {
-    for (int i = 0; i < e->nk; i++)
-        if (!strcmp(e->k[i].name, name)) return &e->k[i];
-    return NULL;
-}
-
 // mtp.idx (pc/convert_9b_q4s.py --mtp): "PMTP", nd, path[128], wsize (Q), tsize (Q), then MT_N records "<QQIIQI".
-int spec_init(Engine* e, const char* dir) {
-    Spec* s = &g_spec;
-    memset(s, 0, sizeof(*s));
+static int spec_read_index(const Engine* e, Spec* s, const char* dir) {
     char p[256];
     size_t sz;
     snprintf(p, sizeof(p), "%s/mtp.idx", dir);
     uint8_t* d = read_file(p, &sz);
-    if (!d || sz < 156 + MT_N * 36 || memcmp(d, "PMTP", 4) || !e->swar || !e->ids) {
+    if (!d || sz < 156 + MT_N * 36 || memcmp(d, "PMTP", 4)) {
         free(d);
         return -1;
     }
@@ -94,6 +87,11 @@ int spec_init(Engine* e, const char* dir) {
     else weights_locate(s->path);
     memcpy(&s->wsize, d + 136, 8);
     memcpy(&s->tsize, d + 144, 8);
+    if (!s->wsize || !s->tsize || s->tsize > UINT64_MAX - s->wsize || !s->nd || s->nd > e->vocab ||
+        s->nd % 128 || s->tsize != (uint64_t)s->nd * (e->hidden / 2 + e->hidden / 16)) {
+        free(d);
+        return -1;
+    }
     for (int i = 0; i < MT_N; i++) {
         const uint8_t* r = d + 156 + i * 36;
         memcpy(&s->t[i].off, r, 8);
@@ -102,14 +100,26 @@ int spec_init(Engine* e, const char* dir) {
         memcpy(&s->t[i].cols, r + 20, 4);
         memcpy(&s->t[i].scales, r + 24, 8);
         memcpy(&s->t[i].fmt, r + 32, 4);
+        if (s->t[i].off > s->wsize || s->t[i].size > s->wsize - s->t[i].off) {
+            free(d);
+            return -1;
+        }
     }
     free(d);
-    s->k_emb = kern_opt(e, "embed_q4row"), s->k_draft = kern_opt(e, "draft_sample");
-    s->k_accept = kern_opt(e, "spec_accept"), s->k_convv = kern_opt(e, "conv_silu_rows_v");
-    s->k_commit = kern_opt(e, "conv_commit"), s->k_deltav = kern_opt(e, "delta_rows_v");
-    s->k_copyg = kern_opt(e, "copy_f32_g"), s->k_rmsg = kern_opt(e, "rmsnorm_g");
+    return 0;
+}
+
+int spec_init(Engine* e, const char* dir) {
+    Spec* s = &g_spec;
+    size_t sz;
+    memset(s, 0, sizeof(*s));
+    if (!e->swar || !e->ids || !e->tq || !e->pf || spec_read_index(e, s, dir)) return -1;
+    s->k_emb = find_kernel(e, "embed_q4row"), s->k_draft = find_kernel(e, "draft_sample");
+    s->k_accept = find_kernel(e, "spec_accept"), s->k_convv = find_kernel(e, "conv_silu_rows_v");
+    s->k_commit = find_kernel(e, "conv_commit"), s->k_deltav = find_kernel(e, "delta_rows_v");
+    s->k_copyg = find_kernel(e, "copy_f32_g"), s->k_rmsg = find_kernel(e, "rmsnorm_g");
     if (!s->k_emb || !s->k_draft || !s->k_accept || !s->k_convv || !s->k_commit || !s->k_deltav || !s->k_copyg ||
-        !s->k_rmsg || !e->tq || !e->pf || s->nd > e->vocab || s->nd % 128)
+        !s->k_rmsg)
         return -1;
     s->theta = 0.5f;   // the defaults: theta 0.5, K 3 on PS4 Pro (Neo), K 2 on Base PS4
     s->kmax = e->neo ? 3 : 2;
@@ -132,17 +142,25 @@ int spec_init(Engine* e, const char* dir) {
     return 0;
 }
 
-// Memory the head needs in the lent block: weights + draft table + cache (16K, TurboQuant) + buffers.
-static uint64_t spec_layout(Engine* e, uint64_t base) {
-    Spec* s = &g_spec;
-    uint64_t p = base;
-#define TAKE(field, bytes) (s->field = (p = (p + 255) & ~255ull), p += (bytes), s->field)
+// Memory the head needs in the lent block: weights + draft table + cache (TurboQuant) + buffers.
+static int spec_layout(const Engine* e, Spec* s, uint64_t base, uint64_t size, uint64_t* need) {
+    uint64_t p = 0, off;
+#define TAKE(field, bytes) do { \
+    if (context_bump(&p, size, (bytes), &off)) return -1; \
+    s->field = base + off; \
+} while (0)
+    if (base % 256 || size > UINT64_MAX - base) return -1;
     TAKE(model, s->wsize);
     TAKE(table, s->tsize);
-    uint64_t kb = (uint64_t)e->n_kv * 8192 * (e->head_dim / 2 + 4);
-    TAKE(kc, 4 * kb);
+    s->capacity = e->max_seq;
+    uint32_t tail_tokens = context_tail_tokens(s->capacity);
+    uint64_t kb = tq_vector_bank_bytes(e->n_kv, e->head_dim, TQ_BANK_TOKENS);
+    uint64_t tail_kb = tq_vector_bank_bytes(e->n_kv, e->head_dim, tail_tokens);
+    uint64_t full = (s->capacity - tail_tokens) / TQ_BANK_TOKENS * 2 * kb;
+    TAKE(kc, full + 2 * tail_kb);
     s->vc = s->kc + kb;
     s->tq_split = 2 * kb;
+    s->tail_k = tail_kb ? s->kc + full : 0;
     uint64_t H = e->hidden, R = e->pf_rows;
     uint32_t nl = 0, ld = 0, npad = e->t[e->head_idx].rows;
     for (uint32_t i = 0; i < e->n_layers; i++)
@@ -160,7 +178,16 @@ static uint64_t spec_layout(Engine* e, uint64_t base) {
     TAKE(xs, (uint64_t)nl * (SPEC_KMAX + 1) * ld * 4);
     TAKE(st, 256);
 #undef TAKE
-    return p - base;
+    *need = p;
+    return 0;
+}
+
+static int spec_context_fits(Engine* e, const char* dir, uint64_t loan_size) {
+    Spec projected = {0};
+    uint64_t need;
+    return !spec_read_index(e, &projected, dir) &&
+           !spec_layout(e, &projected, 0, loan_size, &need) &&
+           weights_available(projected.path, projected.wsize + projected.tsize);
 }
 
 // The head into the lent block [base, base + size): reads the weights and the draft table (~200 MiB, ~2.5 s).
@@ -169,9 +196,9 @@ int spec_load(Engine* e, uint64_t base, uint64_t size, int start) {
     Spec* s = &g_spec;
     if (!s->idx_ok) return -1;
     s->ready = s->on = s->drafted = 0;
-    uint64_t need = spec_layout(e, base);
-    if (need > size) {
-        say("spec: the MTP head needs %u MiB, the block has %u", (unsigned)(need >> 20), (unsigned)(size >> 20));
+    uint64_t need;
+    if (spec_layout(e, s, base, size, &need)) {
+        say("spec: the MTP head does not fit in the %u MiB loan", (unsigned)(size >> 20));
         return -1;
     }
     int f = open(s->path, O_RDONLY);
@@ -201,6 +228,7 @@ int spec_load(Engine* e, uint64_t base, uint64_t size, int start) {
         for (int i = 0; i < MT_N; i++)
             if (s->t[i].fmt == 6) swar_tune_shape(e, &s->t[i], SW(e, i));
     }
+    if (e->gpu_pending) return -1;
     uint32_t* st = (uint32_t*)(uintptr_t)s->st;
     memset(st, 0, 256);
     uint32_t stops[4] = {e->im_end, e->eos2, 248069u /* </think> */, NO_TOKEN};
@@ -236,7 +264,7 @@ static void spec_reset(Engine* e) {
 // indices i0..i0 + c - 1; output O. gate: a GPU word that skips the heavy kernels when set (the draft chain).
 static void mtp_rows(Engine* e, uint64_t E, uint64_t Hs, uint32_t c, uint32_t i0, uint64_t gate) {
     Spec* s = &g_spec;
-    uint32_t H = e->hidden, nq = e->n_heads * e->head_dim, ld = s->t[MT_QKV].rows, G = e->n_heads + 2 * e->n_kv;
+    uint32_t H = e->hidden, nq = e->n_heads * e->head_dim, ld = s->t[MT_QKV].rows;
     double sc = 1.0 / sqrt((double)e->head_dim);
     // X = [rmsnorm_e(E) | rmsnorm_h(Hs)], then x = fc X
     dispatch(e, s->k_rmsg, args(e, "pppufuup", E, SW(e, MT_PRE_E), s->X, H, (double)e->eps, H, 2 * H, gate), c, 256);
@@ -260,18 +288,11 @@ static void mtp_rows(Engine* e, uint64_t E, uint64_t Hs, uint32_t c, uint32_t i0
     HEAD_MM(MT_QKV, s->xn, e->pf_a, c, 0);
     for (uint32_t r = 0; r < c; r++) {
         uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
-        dispatch(e, e->k_qk_tq,
-                 args(e, "pppppppuuufp", q, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), e->rope, s->kc, s->vc, e->tq_tab, i0 + r,
-                      e->n_heads, e->n_kv, (double)e->eps, s->tq_split),
-                 G, 64);
+        tq_write(e, q, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), s->kc, s->vc, i0 + r, s->tq_split, s->tail_k);
     }
     for (uint32_t r = 0; r < c; r++) {
         uint64_t q = e->pf_a + (uint64_t)r * ld * 4, out = s->att + (uint64_t)r * nq * 4;
-        uint32_t pos = i0 + r, blocks = pos / ATT_BLOCK + 1;
-        dispatch(e, e->k_attn_tq,
-                 args(e, "pppppuuufp", q, s->kc, s->vc, e->attn_part, e->tq_tab, pos, e->n_heads, e->n_kv, sc, s->tq_split),
-                 blocks * e->n_kv, 256);
-        dispatch(e, e->k_comb_tq, args(e, "pppuu", e->attn_part, out, e->tq_tab, e->n_heads, blocks), e->n_heads, 256);
+        tq_attend(e, q, s->kc, s->vc, out, i0 + r, sc, s->tq_split, s->tail_k);
     }
     uint64_t gatep = e->pf_a + (uint64_t)(e->n_heads + 2 * e->n_kv) * e->head_dim * 4;
     dispatch(e, e->k_sigr, args(e, "ppuuu", s->att, gatep, nq, ld, c), (c * nq + 255) / 256, 256);
@@ -319,22 +340,28 @@ static void draft_chain(Engine* e, uint32_t last, uint32_t i_last, float inv_tem
 // Hook of the batched prompt (engine_run): after the 9B's layers for n tokens at pos0 (their embedding rows at
 // `stage`), the head gets the pairs of these positions: (carry, x_pos0), (h_pos0, x_pos0+1), ..., and the last h
 // becomes the carry (its pair is completed by the next token: the next batch, or the token drawn now).
-static void spec_prefill(Engine* e, uint64_t stage, uint32_t n, uint32_t pos0) {
+static int spec_prefill(Engine* e, uint64_t stage, uint32_t n, uint32_t pos0) {
     Spec* s = &g_spec;
     uint64_t H = e->hidden;
     s->drafted = 0;
     dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, 1), s->Hc + H * 4, (uint32_t)H, (double)e->eps), n, 256);
     if (pos0 < s->pbase) {   // (cannot happen: the conversation went back before the head started following it)
         s->on = 0;
-        return;
+        return 0;
     }
     pos0 -= s->pbase;   // (the head's index)
     uint32_t first = pos0 == 0 ? 1 : 0, c = n - first;
     if (c) {
+        uint32_t i0 = pos0 - 1 + first;
+        if (!context_span_fits(i0, c, context_draft_pairs(e->ctx_limit, s->pbase, s->capacity))) {
+            fail(e, "MTP prefill exceeds the active context");
+            return -1;
+        }
         dispatch(e, e->k_copy, args(e, "ppu", stage + first * H * 4, s->E, (uint32_t)(c * H)), (uint32_t)(c * H / 256), 256);
-        mtp_rows(e, s->E, s->Hc + first * H * 4, c, pos0 - 1 + first, 0);
+        mtp_rows(e, s->E, s->Hc + first * H * 4, c, i0, 0);
     }
     dispatch(e, e->k_copy, args(e, "ppu", s->Hc + (uint64_t)n * H * 4, s->Hc, (uint32_t)H), (uint32_t)(H / 256), 256);
+    return 0;
 }
 
 // The state block as the CPU sees it (after a submission)
@@ -345,6 +372,13 @@ static volatile uint32_t* ST(void) { return (volatile uint32_t*)(uintptr_t)g_spe
 static int spec_draft(Engine* e, const uint32_t* rows, uint32_t c, uint32_t i0, int stage_last, float inv_temp,
                       uint32_t seed, int kmax) {
     Spec* s = &g_spec;
+    uint32_t pairs = context_draft_pairs(e->ctx_limit, s->pbase, s->capacity);
+    if (!c || !context_span_fits(i0, c, pairs)) {
+        fail(e, "MTP draft exceeds the active context");
+        return -1;
+    }
+    uint32_t room = pairs - i0 - c;
+    if ((uint32_t)kmax > room) kmax = (int)room;
     uint64_t H = e->hidden;
     double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
     volatile uint32_t* st = ST();
@@ -379,6 +413,11 @@ static int spec_draft(Engine* e, const uint32_t* rows, uint32_t c, uint32_t i0, 
 // hidden states (Hc row 0 keeps the carry: h at pos - 1).
 static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float inv_temp, uint32_t seed) {
     Spec* s = &g_spec;
+    if (K > SPEC_KMAX || !context_span_fits(pos, K + 1, e->ctx_limit)) {
+        fail(e, "MTP verification exceeds the active context");
+        return -1;
+    }
+    engine_kv_will_write(e, pos + K + 1);
     uint32_t H = e->hidden, n = K + 1;
     uint64_t rowb = (uint64_t)H * 4;
     volatile uint32_t* st = ST();
@@ -418,22 +457,15 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
             mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
             li++;
         } else {
-            uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv;
+            uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim;
             double sc = 1.0 / sqrt((double)e->head_dim);
             mmr(e, b + 4, e->pf_xn, e->pf_a, n, 0);
             for (uint32_t r = 0; r < n; r++)
-                dispatch(e, e->k_qk_tq,
-                         args(e, "pppppppuuufp", e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3), e->rope, kc, vc,
-                              e->tq_tab, pos + r, e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
-                         G, 64);
+                tq_write(e, e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3), kc, vc, pos + r,
+                         e->tq_split, e->tq_tail_k[i]);
             for (uint32_t r = 0; r < n; r++) {
                 uint64_t q = e->pf_a + (uint64_t)r * ld * 4, out = e->pf_h + (uint64_t)r * nq * 4;
-                uint32_t p = pos + r, blocks = p / ATT_BLOCK + 1;
-                dispatch(e, e->k_attn_tq,
-                         args(e, "pppppuuufp", q, kc, vc, e->attn_part, e->tq_tab, p, e->n_heads, e->n_kv, sc, e->tq_split),
-                         blocks * e->n_kv, 256);
-                dispatch(e, e->k_comb_tq, args(e, "pppuu", e->attn_part, out, e->tq_tab, e->n_heads, blocks), e->n_heads,
-                         256);
+                tq_attend(e, q, kc, vc, out, pos + r, sc, e->tq_split, e->tq_tail_k[i]);
             }
             uint64_t gate = e->pf_a + (uint64_t)(e->n_heads + 2 * e->n_kv) * e->head_dim * 4;
             dispatch(e, e->k_sigr, args(e, "ppuuu", e->pf_h, gate, nq, ld, n), (n * nq + 255) / 256, 256);
@@ -481,8 +513,8 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     float inv_temp = temperature > 0.0f ? 1.0f / temperature : 0.0f;
     double t0 = (double)sceKernelReadTsc() / e->tsc_freq;
     *n_out = 0;
-    if (pos + 1 > (int)e->ctx_limit) {
-        fail(e, "context full (%d tokens)", pos + 1);
+    if (pos < 0 || max_new < 1 || !context_span_fits((uint32_t)pos, 1, e->ctx_limit)) {
+        fail(e, "MTP position %d exceeds context limit %u", pos, e->ctx_limit);
         return -1;
     }
     uint32_t H = e->hidden;
@@ -500,6 +532,10 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     }
     volatile uint32_t* st = ST();
     uint32_t K = st[ST_STOP] && st[ST_K] == 0 ? 0 : st[ST_K];
+    if (K > SPEC_KMAX) {
+        fail(e, "invalid MTP proposal count %u", K);
+        return -1;
+    }
     int room = (int)e->ctx_limit - pos - 1;
     if ((int)K > room) K = room < 0 ? 0 : (uint32_t)room;
     if ((int)K > max_new - 1) K = max_new > 1 ? (uint32_t)(max_new - 1) : 0;
@@ -519,8 +555,8 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     // the head over the new pairs (h_pos+r, x_pos+r+1), r = 0..j (the last with the token just drawn), and a draft
     int stop = 0;
     for (int i = 0; i < 4; i++) stop |= s->stop_rows[i] == nx;
-    if (stop) {
-        // (the turn or the reasoning ends: no draft. The head still gets the pairs of the drafts kept, (h_pos+r,
+    if (stop || j == (uint32_t)room) {
+        // (the turn, reasoning or window ends: no draft. The head still gets the pairs of the drafts kept, (h_pos+r,
         // d_r+1) at index pos + r, so that its cache has no hole there; the carry is h at pos + j, for what comes next)
         begin(e);
         for (uint32_t r = 0; r < j; r++)

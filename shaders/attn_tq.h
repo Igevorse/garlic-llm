@@ -15,16 +15,35 @@
 //      positions consecutive (as the fp16 cache, lane = position); then the scales [n_kv][TQ_SEQ] float
 //   v  [TQ_SEQ][n_kv][128] bytes: byte b = dims 2b (low nibble) and 2b + 1; then the scales [TQ_SEQ][n_kv] float
 // 8.25 MiB per layer and block of 8192 positions with 4 kv heads (fp16 k + int8 v: 24.1 MiB).
-// Positions TQ_SEQ .. 2 TQ_SEQ - 1 (16K of context) are in a second block with the same layout, `split` bytes
+// Positions TQ_SEQ .. 2 TQ_SEQ - 1 are in a second block with the same layout, `split` bytes
 // after the first (the engine keeps them in its lendable block, kv_hi).
+// The banked 9B ABI takes the third block's address and capacity separately.
+
+#include "tq_layout.h"
 
 #define TQ_D 256
 #define TQ_WORDS (TQ_D / 8)
 #define TQ_SEQ MAX_SEQ                           // positions per block
-#define TQ_MAX_BLOCKS (2 * TQ_SEQ / ATT_BLOCK)   // attention blocks of up to 16K positions (layout of `part`)
-#define TQ_KSC(kc, n_kv) ((global float*)((global uint*)(kc) + (ulong)(n_kv) * TQ_WORDS * TQ_SEQ))
-#define TQ_VSC(vc, n_kv) ((global float*)((global uchar*)(vc) + (ulong)TQ_SEQ * (n_kv) * (TQ_D / 2)))
-#define TQ_AT(c, p) ((p) >= TQ_SEQ ? (global void*)((global uchar*)(c) + split) : (global void*)(c))
+#define TQ_KSC(kc, n_kv, seq) ((global float*)((global uint*)(kc) + (ulong)(n_kv) * TQ_WORDS * (seq)))
+#define TQ_VSC(vc, n_kv, seq) ((global float*)((global uchar*)(vc) + (ulong)(seq) * (n_kv) * (TQ_D / 2)))
+#ifdef TQ_BANKED_ABI
+#define qk_rope_cache_tq qk_rope_cache_tq_v3
+#define attn_part_tq attn_part_tq_v3
+#define attn_combine_tq attn_combine_tq_v3
+#define TQ_AT(c, p, tail) (TQ_THIRD_BANK(p, TQ_SEQ) ? (global uchar*)(tail) \
+                                                  : (global uchar*)(c) + TQ_BANK_OFFSET(p, TQ_SEQ, split))
+#define TQ_CAPACITY(p) TQ_BANK_CAPACITY(p, TQ_SEQ, tail_tokens)
+#define TQ_TAIL_ARG , ulong tail_k, uint tail_tokens
+#define TQ_TAIL_V (tail_k + (ulong)tail_tokens * n_kv * (TQ_D / 2 + 4))
+#define TQ_STRIDE_ARG , uint part_stride
+#define TQ_PART_STRIDE part_stride
+#else
+#define TQ_AT(c, p, tail) ((p) >= TQ_SEQ ? (global void*)((global uchar*)(c) + split) : (global void*)(c))
+#define TQ_CAPACITY(p) TQ_SEQ
+#define TQ_TAIL_ARG
+#define TQ_STRIDE_ARG
+#define TQ_PART_STRIDE (2 * TQ_SEQ / ATT_BLOCK)
+#endif
 
 // x[m] = element j + 64 m of a 256-vector held by 64 threads (one wave). Multiplies it by the signs, then applies
 // the unnormalised Walsh-Hadamard transform (natural order): strides 64 and 128 inside each thread, 1 .. 32
@@ -57,14 +76,16 @@ static uint tq_code(float t, global const float* restrict bnd) {
 kernel __attribute__((reqd_work_group_size(64, 1, 1)))
 void qk_rope_cache_tq(global float* qkv, global const float* q_norm, global const float* k_norm,
                       global const float* rope, global uint* kcache, global uchar* vcache,
-                      global const float* restrict tq, uint pos, uint n_heads, uint n_kv, float eps, ulong split) {
+                      global const float* restrict tq, uint pos, uint n_heads, uint n_kv, float eps,
+                      ulong split TQ_TAIL_ARG) {
     local float red[64];
     local float hv[TQ_D];
     local uint cd[TQ_D];
     global const uint* restrict sign = (global const uint*)tq + 32;
-    uint g = GID, j = LID, lp = pos % TQ_SEQ;   // position within its block of the cache
-    kcache = (global uint*)TQ_AT(kcache, pos);
-    vcache = (global uchar*)TQ_AT(vcache, pos);
+    uint g = GID, j = LID, lp = TQ_BANK_POS(pos, TQ_SEQ);   // position within its block of the cache
+    uint seq = TQ_CAPACITY(pos);
+    kcache = (global uint*)TQ_AT(kcache, pos, tail_k);
+    vcache = (global uchar*)TQ_AT(vcache, pos, TQ_TAIL_V);
     float x[4];
     int is_v = g >= n_heads + n_kv;
     global float* h = qkv + g * TQ_D;
@@ -121,14 +142,14 @@ void qk_rope_cache_tq(global float* qkv, global const float* q_norm, global cons
         if (j < TQ_WORDS) {
             uint wd = 0;
             for (uint k = 0; k < 8; k++) wd |= cd[8 * j + k] << (4 * k);
-            kcache[((ulong)kv * TQ_WORDS + j) * TQ_SEQ + lp] = wd;
+            kcache[((ulong)kv * TQ_WORDS + j) * seq + lp] = wd;
         }
-        if (j == 0) TQ_KSC(kcache, n_kv)[(ulong)kv * TQ_SEQ + lp] = norm * 0.0625f;
+        if (j == 0) TQ_KSC(kcache, n_kv, seq)[(ulong)kv * seq + lp] = norm * 0.0625f;
     } else {
         uint kv = g - n_heads - n_kv;
         uint u = cd[4 * j] | cd[4 * j + 1] << 4 | cd[4 * j + 2] << 8 | cd[4 * j + 3] << 12;
         ((global ushort*)vcache)[((ulong)lp * n_kv + kv) * (TQ_D / 4) + j] = (ushort)u;
-        if (j == 0) TQ_VSC(vcache, n_kv)[(ulong)lp * n_kv + kv] = norm * 0.0625f;
+        if (j == 0) TQ_VSC(vcache, n_kv, seq)[(ulong)lp * n_kv + kv] = norm * 0.0625f;
     }
 }
 
@@ -138,7 +159,8 @@ void qk_rope_cache_tq(global float* qkv, global const float* q_norm, global cons
 //   v        wave w: positions w, w + 4, ...; lane = dimensions 4 lane .. 4 lane + 3 (one 16-bit load)
 kernel __attribute__((reqd_work_group_size(256, 1, 1)))
 void attn_part_tq(global const float* q, global const uint* kcache, global const uchar* vcache, global float* part,
-                  global const float* restrict tq, uint pos, uint n_heads, uint n_kv, float scale, ulong split) {
+                  global const float* restrict tq, uint pos, uint n_heads, uint n_kv, float scale,
+                  ulong split TQ_STRIDE_ARG TQ_TAIL_ARG) {
     local float qd[GQ_MAX][TQ_D];
     local float ps[4][GQ_MAX][ATT_BLOCK];
     local float w[GQ_MAX][ATT_BLOCK];
@@ -148,9 +170,10 @@ void attn_part_tq(global const float* q, global const uint* kcache, global const
     uint t = LID, wv = t >> 6, lane = t & 63;
     uint kv = GID % n_kv, blk = GID / n_kv, gq = n_heads / n_kv, n = pos + 1;
     uint p0 = blk * ATT_BLOCK, cnt = n - p0 < ATT_BLOCK ? n - p0 : ATT_BLOCK;
-    uint lp0 = p0 % TQ_SEQ;   // a block never straddles two cache blocks (ATT_BLOCK divides TQ_SEQ)
-    kcache = (global const uint*)TQ_AT(kcache, p0);
-    vcache = (global const uchar*)TQ_AT(vcache, p0);
+    uint lp0 = TQ_BANK_POS(p0, TQ_SEQ);   // a block never straddles two cache blocks (ATT_BLOCK divides TQ_SEQ)
+    uint seq = TQ_CAPACITY(p0);
+    kcache = (global const uint*)TQ_AT(kcache, p0, tail_k);
+    vcache = (global const uchar*)TQ_AT(vcache, p0, TQ_TAIL_V);
 
     if (t < 16) cb[t] = tq[t];
     for (uint i = t; i < GQ_MAX * TQ_D; i += 256)
@@ -159,11 +182,11 @@ void attn_part_tq(global const float* q, global const uint* kcache, global const
 
     float a[GQ_MAX] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (lane < cnt) {
-        global const uint* k = kcache + ((ulong)kv * TQ_WORDS + wv * 8) * TQ_SEQ + lp0 + lane;
+        global const uint* k = kcache + ((ulong)kv * TQ_WORDS + wv * 8) * seq + lp0 + lane;
         uint wd[8];
 #pragma unroll
-        for (uint i = 0; i < 8; i++) wd[i] = k[(ulong)i * TQ_SEQ];
-        float ks = TQ_KSC(kcache, n_kv)[(ulong)kv * TQ_SEQ + lp0 + lane];
+        for (uint i = 0; i < 8; i++) wd[i] = k[(ulong)i * seq];
+        float ks = TQ_KSC(kcache, n_kv, seq)[(ulong)kv * seq + lp0 + lane];
 #pragma unroll
         for (uint i = 0; i < 8; i++)
 #pragma unroll
@@ -201,7 +224,7 @@ void attn_part_tq(global const float* q, global const uint* kcache, global const
     for (uint h = 0; h < GQ_MAX; h++)
         for (uint d = 0; d < 4; d++) o[h][d] = 0.0f;
     global const ushort* v = (global const ushort*)vcache + ((ulong)lp0 * n_kv + kv) * (TQ_D / 4) + lane;
-    global const float* vsc = TQ_VSC(vcache, n_kv) + (ulong)lp0 * n_kv + kv;
+    global const float* vsc = TQ_VSC(vcache, n_kv, seq) + (ulong)lp0 * n_kv + kv;
 #pragma unroll
     for (uint j = 0; j < ATT_BLOCK / 4; j++) {
         uint jj = wv + 4 * j, jc = jj < cnt ? jj : cnt - 1;
@@ -219,31 +242,32 @@ void attn_part_tq(global const float* q, global const uint* kcache, global const
     BARRIER();
     for (uint i = t; i < gq * TQ_D; i += 256) {
         uint h = i / TQ_D, d = i % TQ_D, qh = kv * gq + h;
-        part[((ulong)qh * TQ_MAX_BLOCKS + blk) * TQ_D + d] = acc[0][h][d] + acc[1][h][d] + acc[2][h][d] + acc[3][h][d];
+        part[TQ_PART_INDEX((ulong)qh, blk, TQ_PART_STRIDE) * TQ_D + d] =
+            acc[0][h][d] + acc[1][h][d] + acc[2][h][d] + acc[3][h][d];
     }
     if (lane == 0 && wv < gq) {
         uint qh = kv * gq + wv;
-        global float* pm = part + (ulong)n_heads * TQ_MAX_BLOCKS * TQ_D;
-        pm[qh * TQ_MAX_BLOCKS + blk] = m;
-        pm[(n_heads + qh) * TQ_MAX_BLOCKS + blk] = sum;
+        global float* pm = part + (ulong)n_heads * TQ_PART_STRIDE * TQ_D;
+        pm[TQ_PART_INDEX(qh, blk, TQ_PART_STRIDE)] = m;
+        pm[TQ_PART_INDEX(n_heads + qh, blk, TQ_PART_STRIDE)] = sum;
     }
 }
 
 // One group of 256 threads per q head: merge the blocks (as attn_combine), then rotate back: o = s * (H o') / 16.
 kernel __attribute__((reqd_work_group_size(TQ_D, 1, 1)))
 void attn_combine_tq(global const float* part, global float* out, global const float* restrict tq, uint n_heads,
-                     uint n_blocks) {
+                     uint n_blocks TQ_STRIDE_ARG) {
     local float hv[TQ_D];
     global const uint* restrict sign = (global const uint*)tq + 32;
     uint h = GID, t = LID;
-    global const float* pm = part + (ulong)n_heads * TQ_MAX_BLOCKS * TQ_D + h * TQ_MAX_BLOCKS;
-    global const float* psum = pm + n_heads * TQ_MAX_BLOCKS;
+    global const float* pm = part + (ulong)n_heads * TQ_PART_STRIDE * TQ_D + h * TQ_PART_STRIDE;
+    global const float* psum = pm + n_heads * TQ_PART_STRIDE;
     float m = -3.0e38f;
     for (uint b = 0; b < n_blocks; b++) m = __builtin_fmaxf(m, pm[b]);
     float o = 0.0f, sum = 0.0f;
     for (uint b = 0; b < n_blocks; b++) {
         float wb = exp_(pm[b] - m);
-        o += wb * part[((ulong)h * TQ_MAX_BLOCKS + b) * TQ_D + t];
+        o += wb * part[TQ_PART_INDEX((ulong)h, b, TQ_PART_STRIDE) * TQ_D + t];
         sum += wb * psum[b];
     }
     hv[t] = o / sum;

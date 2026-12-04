@@ -32,6 +32,7 @@
 #include "api_proto.h"
 #include "engine.h"
 #include "models.h"
+#include "context_layout.h"
 #include "tokenizer.h"
 #include "pyrun.h"
 #include "report.h"
@@ -362,7 +363,7 @@ static int code_msg(void) {
 static void view_update(void) {
     view.model = MODEL_SHOWN;
     view.pos = pos;
-    view.max_seq = (int)eng.max_seq;
+    view.max_seq = (int)eng.ctx_limit;
     view.can_run = !generating && code_msg() >= 0;
     view.generating = generating;
     view.time = now();
@@ -812,31 +813,36 @@ static void start_turn(const char* user_text) {
 
 
 // Test of the long context cache (shaders/attn.h ATTN_SPLIT, attn_tq.h), when /data/garlic_kvtest.txt says 1: a
-// prompt of more than max_seq / 2 tokens with one fact near the start and one past the middle (and, three >= 1, a
-// third past 7600; three = 2, a fourth past 14500, in the second 8K of the 16K TurboQuant cache); the greedy answer
+// prompt with one fact near the start and one past 4300 (and, extra >= 1, a third past 7600; extra >= 2,
+// a fourth past 14500; extra = 3, a fifth past 17000, in the third bank of the TurboQuant cache); the greedy answer
 // must have them all. The prompt's ids and the logits after it go to /data/garlic_kvtest_<tokens>.bin, to compare
 // with a reference.
-static void kv_case(int three) {
-    static uint32_t ids[16384];
-    int n = 0, max = 16384;
+static void kv_case(int extra) {
+    static uint32_t ids[TEXT_CONTEXT_24K];
+    int n = 0, max = (int)eng.ctx_limit;
     ids[n++] = IM_START;
     n = encode_into(ids, n, max, "user\nLee este texto con atención. El número secreto es 7351.\n");
     const char* filler = "La lluvia caía despacio sobre los tejados del pueblo mientras los vecinos conversaban en la plaza "
                          "sobre la cosecha, el precio del pan y las fiestas del verano que pronto llegarían. ";
     while (n < 4300) n = encode_into(ids, n, max, filler);
     n = encode_into(ids, n, max, "La palabra secreta es GIRASOL. ");
-    if (three) {
+    if (extra) {
         while (n < 7600) n = encode_into(ids, n, max, filler);
         n = encode_into(ids, n, max, "El color secreto es TURQUESA. ");
     }
-    if (three == 2) {
+    if (extra >= 2) {
         while (n < 14500) n = encode_into(ids, n, max, filler);
         n = encode_into(ids, n, max, "El animal secreto es PELÍCANO. ");
     }
+    if (extra == 3) {
+        while (n < 17000) n = encode_into(ids, n, max, filler);
+        n = encode_into(ids, n, max, "El lugar secreto es VALPARAÍSO. ");
+    }
     for (int i = 0; i < 3; i++) n = encode_into(ids, n, max, filler);
-    n = encode_into(ids, n, max, three == 2 ? "\n¿Cuál es el número secreto, cuál es la palabra secreta, cuál es el color "
+    n = encode_into(ids, n, max, extra == 3 ? "\nIndica el número, la palabra, el color, el animal y el lugar secretos."
+                                 : extra == 2 ? "\n¿Cuál es el número secreto, cuál es la palabra secreta, cuál es el color "
                                               "secreto y cuál es el animal secreto? Responde en una línea."
-                                 : three ? "\n¿Cuál es el número secreto, cuál es la palabra secreta y cuál es el color "
+                                 : extra ? "\n¿Cuál es el número secreto, cuál es la palabra secreta y cuál es el color "
                                            "secreto? Responde en una línea."
                                          : "\n¿Cuál es el número secreto y cuál es la palabra secreta? Responde en una línea.");
     ids[n++] = IM_END;
@@ -945,9 +951,9 @@ static void kv_split_test(void) {
     free(flag);
     if (!on) return;
     speed_case();
-    kv_case(0);
-    if (eng.ctx_limit >= 8192) kv_case(1);
-    if (eng.ctx_limit >= 16384) kv_case(2);
+    if (eng.ctx_limit >= TQ_BANK_TOKENS) kv_case(0), kv_case(1);
+    if (eng.ctx_limit >= TEXT_CONTEXT_16K) kv_case(2);
+    if (context_tail_tokens(eng.ctx_limit)) kv_case(3);
 }
 
 
@@ -1694,21 +1700,27 @@ static void show_voice(int state) { vs_publish(state == VM_THINK, 0, 0); }
 
 #ifdef GARLIC_SPEC
 // The MTP head (speculative decoding, engine_spec.inc) lives in T3's weights memory outside voice mode.
-static int spec_lent;
+static int spec_lent, spec_configured;
 
 static void spec_lend(void) {
-    if (spec_lent || !eng.t3.ready) return;
+    if (!spec_configured || spec_lent || !eng.t3.ready) return;
     double t0 = now();
     if (spec_load(&eng, eng.t3.model, eng.t3.gpu_size, pos) == 0) {   // (it follows the conversation from here)
         spec_lent = 1;
         say("spec: MTP head in T3's memory in %.2f s (following the conversation from position %d)", now() - t0, pos);
+    } else if (!eng.gpu_pending && t3_reload(&eng)) {
+        // A failed weight read may already have overwritten T3.
+        eng.t3.ready = tts_ready = 0;
+        say("voice: could not restore T3 after the MTP load failed");
     }
 }
 #endif
 
 static void voice_mode(void) {
+    if (eng.gpu_pending) show_error(eng.error);
     in_voice_mode = 1;
     api_snap_n = 0;   // (the voice works in the dictation's memory)
+    int t3_ok = 1;
 #ifdef GARLIC_SPEC
     if (spec_lent) {   // the MTP head had T3's weights memory: T3 reads its weights again (~3.5 s)
         double t0 = now();
@@ -1717,10 +1729,12 @@ static void voice_mode(void) {
         spec_unload(&eng);
         spec_lent = 0;
         int bad = t3_reload(&eng);
+        t3_ok = !bad;
         say("voice: T3's weights read again in %.2f s (%s)", now() - t0, bad ? "FAILED" : "ok");
     }
 #endif
-    int speak = tts_enter();
+    int speak = t3_ok && tts_enter();
+    if (eng.gpu_pending) show_error(eng.error);
     if (!speak && tts_ready) toast(S_VOICE_NO_TTS);
     vs_start();
     uint32_t prev = read_buttons();
@@ -1744,7 +1758,9 @@ static void voice_mode(void) {
             if (generating) finish_turn(0);
             static char text[2048];
             uint32_t hold = pressed & ORBIS_PAD_BUTTON_SQUARE ? ORBIS_PAD_BUTTON_SQUARE : ORBIS_PAD_BUTTON_L2;
-            if (voice_to_text(hold, NULL, text, sizeof(text))) start_turn(text);
+            int heard = voice_to_text(hold, NULL, text, sizeof(text));
+            if (eng.gpu_pending) show_error(eng.error);
+            if (heard) start_turn(text);
             prev = read_buttons();
         }
         // one unit of GPU work: the voice while less than TTS_AHEAD of audio is queued (and a piece is ready for
@@ -1753,6 +1769,7 @@ static void voice_mode(void) {
         else if (generating) generate_one();
         else if (pos == 0) system_ahead(8);   // idle: the system prompt of the next conversation
         else sceKernelUsleep(8000);           // nothing to do: the buttons are read ~100 times a second
+        if (eng.gpu_pending) show_error(eng.error);
         vs_publish(0, 0, 0);
         double tn = now();
         if (tn - t_stats >= 10.0) {   // how smooth the screen is, every 10 s
@@ -1937,7 +1954,7 @@ static const struct {
 };
 #define N_ASR_LANGS (int)(sizeof(asr_langs) / sizeof(asr_langs[0]))
 
-static void asr_start(int sys_lang) {
+static int asr_choice(int sys_lang, int* language_prompt) {
     int model = ASR_PARAKEET, li = -1;
     for (int i = 0; i < N_ASR_LANGS; i++)
         if (asr_langs[i].sys == sys_lang) model = ASR_NEMOTRON, li = i;
@@ -1958,15 +1975,24 @@ static void asr_start(int sys_lang) {
         say("dictation: %s says \"%s %s\"", ASR_FILE, word[0], word[1]);
     }
     free(f);
+    *language_prompt = prompt;
+    return model;
+}
+
+static void asr_start(int model, int prompt) {
     if (model == ASR_NEMOTRON) {
-        if (asr_init(&eng, ASSETS, ASR_NEMOTRON, prompt) == 0) {
+        int r = asr_init(&eng, ASSETS, ASR_NEMOTRON, prompt);
+        if (r < -1) show_error(eng.error);
+        if (!r) {
             say("speech to text ready (Nemotron 3.5 ASR, prompt %d): up to %u s of audio", prompt,
                 eng.asr.max_frames * 8 / 100);
             return;
         }
         say("Nemotron 3.5 ASR not available: Parakeet instead");
     }
-    if (asr_init(&eng, ASSETS, ASR_PARAKEET, 0) == 0)
+    int r = asr_init(&eng, ASSETS, ASR_PARAKEET, 0);
+    if (r < -1) show_error(eng.error);
+    if (!r)
         say("speech to text ready (Parakeet TDT 0.6B v3): up to %u s of audio", eng.asr.max_frames * 8 / 100);
     else
         say("speech to text not available (missing or no GPU memory left)");
@@ -2059,6 +2085,27 @@ static void model_choose(void) {
 
 extern struct { int can_do_threads, threaded, secure; volatile int threads_minus_1; } __libc;
 
+static const char* boot_context_services(int asr_model, int asr_prompt) {
+    if (t3_init(&eng, ASSETS) == 0)   // text to speech, first half (Chatterbox T3)
+        say("T3 ready; GPU memory used %u of %u MiB", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20));
+    else
+        say("T3 did not initialize (%s)", eng.error[0] ? eng.error : "missing or incomplete assets");
+    if (eng.gpu_pending) show_error(eng.error);
+    loading((void*)tr(S_LOADING_VOICE), 0.99f, NULL);
+    asr_start(asr_model, asr_prompt);
+    int mtp_ready = 0;
+#ifdef GARLIC_SPEC
+    spec_configured = spec_init(&eng, ASSETS) == 0;
+    if (spec_configured) spec_lend();   // (before the start-up tests: they use it)
+    else say("spec: no MTP head (mtp.idx, the q4s model or a kernel missing)");
+    mtp_ready = spec_lent;
+    if (eng.gpu_pending) show_error(eng.error);
+#endif
+    tts_boot();
+    if (eng.gpu_pending) show_error(eng.error);
+    return engine_startup_issue(&eng, tts_ready, mtp_ready);
+}
+
 int main(void) {
     __libc.threads_minus_1 = 1;
     if (rename(LOG_FILE, LOG_PREV)) unlink(LOG_FILE);   // the last log of this app is kept, as LOG_PREV
@@ -2094,32 +2141,29 @@ int main(void) {
     if (!tdata || tok_load(&tok, tdata, tsize)) show_error("tokenizer.bin");
     say("tokenizer: %u tokens", tok.n_vocab);
     eng_margin_mb = 64 - ui_screen_pool_mb();   // (the screen block came out of the system's 64 MiB)
-    const char* eng_assets = ASSETS;
-    if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
-    say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
-        "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20),
-        eng.tq ? "TurboQuant 4-bit" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
-    if (t3_init(&eng, ASSETS) == 0) {   // text to speech, first half (Chatterbox T3)
-        say("T3 ready; GPU memory used %u of %u MiB", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20));
-    } else {
-        say("T3 not loaded: %s", eng.error);
-    }
-    loading((void*)tr(S_LOADING_VOICE), 0.99f, NULL);
     asr_started = asr_lang_code();   // (Settings > App: the dictation's language, applied at start)
-    asr_start(asr_started);
+    int asr_prompt, asr_model = asr_choice(asr_started, &asr_prompt);
+    if (engine_init(&eng, ASSETS, asr_model, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
+    const char* retry = boot_context_services(asr_model, asr_prompt);
+    if (retry) {
+        say("context: %s; retrying startup with the legacy layout", retry);
+        if (engine_startup_fallback(&eng, retry, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
+#ifdef GARLIC_SPEC
+        spec_lent = 0;
+#endif
+        api_snap_n = 0;
+        boot_context_services(asr_model, asr_prompt);
+    }
     size_t flex0 = 0;   // system memory left (the 9B's dictation weights live there; Python borrows them)
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex0);
-    say("GPU memory used: %u of %u MiB; system RAM free: %u MiB", (unsigned)(eng.next >> 20),
-        (unsigned)(eng.mem_size >> 20), (unsigned)(flex0 >> 20));
-#ifdef GARLIC_SPEC
-    if (spec_init(&eng, eng_assets) == 0) spec_lend();   // (before the start-up tests: they use it)
-    else say("spec: no MTP head (mtp.idx, the q4s model or a kernel missing)");
-#endif
+    say("GPU memory used: %u of %u MiB; system RAM free: %u MiB; context cache %s",
+        (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20), (unsigned)(flex0 >> 20),
+        eng.tq ? "TurboQuant 4-bit" : "fp16 k + int8 v");
+    if (tts_ready)
+        say("context: text/API %u tokens; voice %u tokens; %s", eng.ctx_limit, eng.lend_ctx, eng.context_reason);
+    else
+        say("context: text/API %u tokens; spoken replies unavailable; %s", eng.ctx_limit, eng.context_reason);
     kv_split_test();
-    tts_boot();
-    size_t flex1 = 0;
-    ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex1);
-    say("voice %s; system RAM free: %u MiB", tts_ready ? "ready" : "not available", (unsigned)(flex1 >> 20));
     view.temperature = 0.7f;
     think_config();
     api_set_model(MODEL_SHOWN);

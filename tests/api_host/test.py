@@ -22,6 +22,7 @@ import time
 PORT = 18080
 KEY = "test-key"
 DELAY_MS = 10          # one step of the mock's reply (up to 3 tokens)
+CONTEXT = 24576
 LOG = os.path.join("build", "api_server_test.log")
 
 checks = fails = 0
@@ -175,10 +176,10 @@ def test_endpoints():
         status, headers, raw = call("GET", path)
         m = json.loads(raw)["data"][0]
         check(status == 200 and m["id"] == "Qwen3.5-9B" and m["object"] == "model", path)
-        check(m.get("context_length") == 16384, path + " reports the context window")
+        check(m.get("context_length") == CONTEXT, path + " reports the context window")
         check(headers.get("access-control-allow-origin") == "*", path + " CORS header")
     status, _, raw = call("GET", "/v1/models/Qwen3.5-9B")
-    check(status == 200 and json.loads(raw)["context_length"] == 16384, "/v1/models/<id>")
+    check(status == 200 and json.loads(raw)["context_length"] == CONTEXT, "/v1/models/<id>")
     status, _, raw = call("GET", "/v1/models/another-model")
     check(status == 404 and json.loads(raw)["error"]["code"] == "model_not_found", "/v1/models/<unknown id>")
     status, _, raw = call("GET", "/openapi.json", key=None)
@@ -339,7 +340,7 @@ def test_tool_choice():
 
 def agent_tools(n):
     """n tools as a coding agent sends them: a description, three parameters, an enum, what is required. With
-    Qwen's tokenizer each takes about 100 tokens, so 100 of them take 10.5K of the 16K context."""
+    Qwen's tokenizer each takes about 100 tokens, so 100 of them take 10.5K of the context."""
     out = []
     for i in range(n):
         out.append({"type": "function", "function": {
@@ -405,15 +406,15 @@ def test_limits():
     # tools and messages that do not fit: the numbers, without the words that make some clients drop their tools
     big = agent_tools(60)
     for t in big:
-        t["function"]["description"] = "A long description of what this does. " * 40
+        t["function"]["description"] = "A long description of what this does. " * 80
     status, r = chat({"messages": USER_HI, "tools": big})
     msg = r["error"]["message"] if r else ""
     check(status == 400 and r["error"]["code"] == "context_length_exceeded", "too long with tools: 400")
-    check(msg.startswith("This model's maximum context length is 16384 tokens. However, your messages take more than"),
+    check(msg.startswith(f"This model's maximum context length is {CONTEXT} tokens. However, your messages take more than"),
           "too long: as OpenAI words it: " + msg)
     check("60 schemas sent with the request take" in msg and not has_word(msg, "tool", "function"),
           "too long: the tools' share, not called tools")
-    long_history = [{"role": "user", "content": "word " * 9000}, {"role": "assistant", "content": "ok"},
+    long_history = [{"role": "user", "content": "word " * 18000}, {"role": "assistant", "content": "ok"},
                     {"role": "user", "content": "more " * 1000}]
     status, r = chat({"messages": long_history, "max_tokens": 8000})
     msg = r["error"]["message"] if r else ""
@@ -440,6 +441,25 @@ def test_limits():
           "a body of 1 MiB exactly is read (and is too long for the context)")
     log = log_text()
     check("request refused (" in log and "JSON values" in log and "over 1048576" in log, "refusals are logged")
+
+
+def test_context_boundary():
+    messages = [{"role": "system", "content": "x"}] + USER_HI
+    status, r = chat({"messages": messages, "max_tokens": 1})
+    check(status == 200, "measure wrapper tokens with the real tokenizer")
+    overhead = r["usage"]["prompt_tokens"] - 1
+    for reply in (1, 16384):
+        exact = CONTEXT - overhead - reply - 2
+        messages[0]["content"] = "x" + " x" * (exact - 1)
+        status, r = chat({"messages": messages, "max_tokens": reply})
+        check(status == 200 and r["usage"]["prompt_tokens"] == CONTEXT - reply - 2,
+              f"prompt and {reply} reply tokens exactly fit")
+        messages[0]["content"] += " x"
+        status, r = chat({"messages": messages, "max_tokens": reply})
+        check(status == 400 and r["error"]["code"] == "context_length_exceeded",
+              f"one more prompt token leaves no room for {reply} reply tokens")
+    status, r = chat({"messages": USER_HI, "max_tokens": 16385})
+    check(status == 400 and r["error"]["code"] == "invalid_body", "explicit max_tokens is still capped at 16384")
 
 
 def test_think():
@@ -575,6 +595,26 @@ def test_disconnect():
     check(log.count("the client left") >= 2, "the replies whose clients left are logged")
 
 
+def test_queued_half_close():
+    body = {"messages": [{"role": "user", "content": "long 3000"}], "stream": True, "max_tokens": 360}
+    with raw_request(body) as active, active.makefile("rb") as running:
+        check(running.readline() == b"HTTP/1.1 200 OK\r\n", "a long reply has started")
+        with raw_request({"messages": USER_HI}) as queued:
+            queued.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 1
+            h = health()
+            while h["waiting"] != 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+                h = health()
+            check(h["busy"] and h["waiting"] == 1, "the half-closed client waited behind the active reply")
+            check(b"data: [DONE]\n\n" in running.read(), "the active reply finished")
+            check(queued.recv(1) == b"", "a queued client that half-closes receives EOF, not a reply")
+    check(wait_idle(3) is not None, "idle again after discarding the half-closed request")
+    status, r = chat({"messages": USER_HI})
+    check(status == 200 and r["choices"][0]["message"]["content"] == "Hello! You said: hi",
+          "the next chat completion still succeeds")
+
+
 def test_curl():
     curl = shutil.which("curl")
     if not curl:
@@ -612,8 +652,8 @@ def main():
             except OSError:
                 time.sleep(0.05)
         tests = [test_endpoints, test_key, test_cors, test_plain, test_stream, test_tools, test_tool_choice,
-                 test_agent_request, test_limits, test_think, test_long_default, test_busy, test_queue_full,
-                 test_disconnect, test_curl]
+                 test_agent_request, test_limits, test_context_boundary, test_think, test_long_default, test_busy, test_queue_full,
+                 test_disconnect, test_queued_half_close, test_curl]
         for t in tests:
             before = fails
             t0 = time.time()

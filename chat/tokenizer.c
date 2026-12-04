@@ -10,6 +10,7 @@
 
 #include "tokenizer.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,7 +177,7 @@ static int pretoken(const uint8_t* s, int n, int i) {
 // again and again, until no pair has a merge.
 
 // A pre-token of up to 512 bytes (nearly all of them): on the stack, each merge found by a look at every pair.
-static int bpe(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, int max) {
+static int bpe(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, int max, int complete) {
     uint32_t buf[512];   // (n <= 512: longer ones go to bpe_long)
     for (int i = 0; i < n; i++) buf[i] = t->byte_id[s[i]];
     int len = n;
@@ -196,7 +197,10 @@ static int bpe(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, int m
         memmove(buf + best_i + 1, buf + best_i + 2, (len - best_i - 2) * sizeof(uint32_t));
         len--;
     }
-    if (len > max) len = max;
+    if (len > max) {
+        if (complete) return TOK_ENCODE_FULL;
+        len = max;
+    }
     memcpy(out, buf, len * sizeof(uint32_t));
     return len;
 }
@@ -287,12 +291,13 @@ static int pair_kept(const Tokenizer* t, uint32_t a, uint32_t b) {
     if (la + lb > 512) return 1;   // (no two tokens are that long together: Qwen's longest has 128 bytes)
     memcpy(s, t->raw[a], la);
     memcpy(s + la, t->raw[b], lb);
-    return bpe(t, s, la + lb, ids, 3) == 2 && ids[0] == a && ids[1] == b;
+    return bpe(t, s, la + lb, ids, 3, 0) == 2 && ids[0] == a && ids[1] == b;
 }
 
-static int bpe_long(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, int max) {
+static int bpe_long(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, int max, int complete) {
     int win = n < BPE_WINDOW ? n : BPE_WINDOW;
     void* mem = malloc((size_t)win * 40);   // id, next, prev, ids (4 bytes each), the heap (3 pairs of 8)
+    if (!mem && complete) return TOK_ENCODE_NOMEM;
     uint32_t small[512];
     int margin = BPE_MARGIN;
     uint32_t* ids = mem ? (uint32_t*)mem + 3 * win : small;
@@ -300,7 +305,7 @@ static int bpe_long(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, 
     int count = 0, at = 0, backed = 0;   // out[0, count) is s[0, at); backed: bytes given back since then
     while (at < n && count < max) {
         int len = n - at < win ? n - at : win;
-        int k = mem ? bpe_heap(t, mem, win, s + at, len, ids) : bpe(t, s + at, len, ids, len);
+        int k = mem ? bpe_heap(t, mem, win, s + at, len, ids) : bpe(t, s + at, len, ids, len, 0);
         if (count > 0 && !pair_kept(t, out[count - 1], ids[0]) &&
             backed + t->raw_len[out[count - 1]] < (win - margin) / 2) {
             count--;   // (the last token kept is read again with this window)
@@ -316,19 +321,30 @@ static int bpe_long(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, 
         count += keep, at += end, backed = 0;
     }
     free(mem);
-    return count;
+    return complete && at != n ? TOK_ENCODE_FULL : count;
+}
+
+static int encode(const Tokenizer* t, const char* utf8, int n, uint32_t* out, int max, int complete) {
+    const uint8_t* s = (const uint8_t*)utf8;
+    int i = 0, count = 0;
+    while (i < n && count < max) {
+        int l = pretoken(s, n, i);
+        int k = l <= 512 ? bpe(t, s + i, l, out + count, max - count, complete)
+                         : bpe_long(t, s + i, l, out + count, max - count, complete);
+        if (k < 0) return k;
+        count += k;
+        i += l;
+    }
+    return complete && i != n ? TOK_ENCODE_FULL : count;
 }
 
 int tok_encode(const Tokenizer* t, const char* utf8, uint32_t* out, int max) {
-    const uint8_t* s = (const uint8_t*)utf8;
-    int n = (int)strlen(utf8), i = 0, count = 0;
-    while (i < n && count < max) {
-        int l = pretoken(s, n, i);
-        if (l <= 512) count += bpe(t, s + i, l, out + count, max - count);
-        else count += bpe_long(t, s + i, l, out + count, max - count);
-        i += l;
-    }
-    return count;
+    return encode(t, utf8, (int)strlen(utf8), out, max, 0);
+}
+
+int tok_encode_complete(const Tokenizer* t, const char* utf8, size_t len, uint32_t* out, int max) {
+    if (len > INT_MAX - 4u || max < 0) return TOK_ENCODE_ERROR;
+    return encode(t, utf8, (int)len, out, max, 1);
 }
 
 int tok_piece(const Tokenizer* t, uint32_t id, const uint8_t** bytes) {
